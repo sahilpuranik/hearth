@@ -1,30 +1,42 @@
 # HEARTH
 
-A table centerpiece that notices who goes unheard and gently tunes a
-conversation among strangers. ECE/CS M119. See `CLAUDE.md` for the design,
-and `docs/WIRING.md` for what to build next.
+A three-seat tabletop icebreaker for ECE/CS M119. Hold your pad while you talk.
+When two seats exchange turns, the centerpiece can point toward the third seat
+and pulse its light. Anyone can take the opening or let it pass.
 
-## Run it
-```bash
+## Rehearse on a laptop
+
+From the project root, run the following, then open http://localhost:8000.
+
+```sh
 cd laptop
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt   # once
-.venv/bin/python -m hearth                  # with the board plugged in
-.venv/bin/python -m hearth --no-board       # pure simulation
+python3 -m hearth --no-board
 ```
-Open http://localhost:8000. Hold a seat (or keys 1–4) to simulate a pad.
-Optional: `export ANTHROPIC_API_KEY=...` for Claude-written prompts (falls
-back to a built-in bank automatically).
 
-## Firmware
-```bash
-./run.sh                      # build + flash ESP32 + serial monitor
-python3 tools/padcheck.py     # spoken pad acceptance test
-python3 tools/capture.py -s 5 --send "S 90"   # send a command, read output
-```
+1. Hold key **1** for two seconds and release. Within five seconds, do the same with **2**.
+2. After the release settles, the operator view should point to seat **3**. Press **3** to take the opening, or wait five seconds for it to fade.
+3. Release all pads and click **New group**. Repeat with **2** then **3**. This time seat **1** gets the invitation.
+
+The default demo runs offline. Touch identifies the seat. If a connected mic
+detects elevated sound, the app can wait up to three seconds from release before
+offering the opening. No audio recording or transcription is required.
+
+## Bench and demo
+
+Run `python3 -m hearth` from `laptop/` for USB serial, or pass `--port DEVICE`.
+One ESP32 pad has been exercised on hardware. The full three-seat build,
+servo bearings, mic timing in crowd noise, and required Nano 33 IoT need bench
+validation. Follow [the wiring guide](docs/WIRING.md) and run
+`python3 tools/padcheck.py` from the root for each pad. Button 0 starts a new
+group in demo mode.
+
+The original four-seat multi-goal prototype runs with `--experimental`.
+The scripted scenarios in `tools/simulate.py` target that mode.
+See [the team handoff](CLAUDE.md) for design decisions and demo priorities.
 
 ## Tests
-```bash
-firmware/tests/run.sh                              # pad detector (host C++)
-cd laptop && python3 -m unittest discover -s tests # engine + policy
-python3 tools/simulate.py ignored                  # end-to-end, app running
+
+```sh
+bash firmware/tests/run.sh
+(cd laptop && python3 -m unittest discover -s tests)
 ```

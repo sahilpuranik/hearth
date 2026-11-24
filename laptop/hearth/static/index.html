@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HEARTH</title>
 <style>
+  [hidden] { display: none !important; }
   :root {
     --bg: #14110f; --panel: #1f1a17; --line: #3a312b; --ink: #f3e9df; --dim: #a8988a;
     --goal: #ff7814; --good: #6fcf8f; --bad: #e0675a;
@@ -52,6 +53,7 @@
   <h1>HEARTH</h1>
   <span id="board" class="pill">board: …</span>
   <span id="llm" class="pill">prompts: …</span>
+  <button class="small" id="newGroup" hidden>New group</button>
   <span id="clock" class="pill">0:00</span>
   <div class="goals" id="goals"></div>
 </header>
@@ -64,7 +66,7 @@
       <div class="stat"><b id="sPace">–</b><span>turns / min</span></div>
       <div class="stat"><b id="sMic">–</b><span>mic dB (floor)</span></div>
     </div>
-    <p class="hint">Simulate a pad: press and hold a seat, or hold keys <b>1–4</b>. Arrows = "B responded to A"; thicker = more often.
+    <p id="instructions" class="hint">Simulate a pad: press and hold a seat, or hold keys <b>1–4</b>. Arrows = "B responded to A"; thicker = more often.
       The ring around a seat fills as that person goes unheard. Ⓗ = real hardware pad.</p>
   </section>
   <section class="right">
@@ -125,7 +127,7 @@ function drawTable() {
   // seats
   S.seats.forEach(s => {
     const [x, y] = pos(s.bearing, R), floor = S.floor === s.idx;
-    const u = Math.min(1, s.unheard), circ = 2 * Math.PI * 40;
+    const u = S.handoff ? 0 : Math.min(1, s.unheard), circ = 2 * Math.PI * 40;
     const op = s.active ? 1 : 0.3;
     h += `<g class="seat" data-seat="${s.idx}" opacity="${op}">
       <circle cx="${x}" cy="${y}" r="40" fill="${floor ? g : "#2a231e"}" stroke="${s.hand ? "#f3e9df" : "#3a312b"}" stroke-width="${s.hand ? 3 : 1.5}"/>
@@ -153,6 +155,10 @@ function render() {
   $("sCon").textContent = Math.round(S.connected * 100) + "%";
   $("sPace").textContent = S.pace.toFixed(1);
   $("sMic").textContent = S.mic_db == null ? "–" : `${S.mic_db.toFixed(0)} (${S.noise_db.toFixed(0)})`;
+  $("newGroup").hidden = !S.handoff;
+  for (const id of ["goals", "llm", "btn0", "btn1", "learn"]) $(id).hidden = S.handoff;
+  $("learn").previousElementSibling.hidden = S.handoff;
+  if (S.handoff) $("instructions").textContent = "Hold a seat or a key (1–3) while talking. Arrows show nearby turns. An invitation is optional.";
   drawTable();
 
   const p = S.prompt, el = $("prompt");
@@ -167,9 +173,10 @@ function render() {
     el.querySelector(".text").textContent = S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…";
     el.querySelector(".meta").textContent = `goal: ${S.goal} · wrap-up buzz after ${S.monologue_s}s`;
   }
+  if (S.handoff) el.querySelector(".meta").textContent = p ? "Optional opening" : "Three-seat handoff";
   $("log").innerHTML = S.log.map(e => `<div><span class="k">${e.kind}</span><span>${esc(e.text)}${e.src ? ` <i style="color:var(--dim)">(${e.src})</i>` : ""}</span>
     <span class="o">${e.outcome === "success" ? "✅" : e.outcome === "fail" ? "❌" : e.kind === "wrap_up" ? "📳" : "…"}</span></div>`).join("")
-    || `<div style="color:var(--dim)">Nothing yet. HEARTH waits ~25 s before nudging.</div>`;
+    || (S.handoff ? "Waiting for a handoff." : "Waiting for a nudge.");
   $("learn").innerHTML = Object.entries(S.learn).map(([k, v]) =>
     `<div style="font-size:13px">${k} <span style="color:var(--dim)">· ${Math.round(v.p * 100)}% (${Math.round(v.a + v.b - 2)} tries)</span></div>
      <div class="bar"><i style="width:${v.p * 100}%"></i></div>`).join("");
@@ -187,6 +194,7 @@ async function loop() {
 loop();
 
 $("goals").onclick = e => { const g = e.target.dataset.goal; if (g) post("/api/goal", {goal: g}); };
+$("newGroup").onclick = () => post("/api/new-group");
 $("cal").onclick = () => post("/api/calibrate");
 $("btn0").onclick = () => post("/api/button", {id: 0});
 $("btn1").onclick = () => post("/api/button", {id: 1});

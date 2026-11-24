@@ -6,24 +6,33 @@ multimodal input, multimodal output, intelligence, beyond-screen value,
 usefulness, **robustness** (loud, crowded "mingle" room: matters more than
 features), and novelty.
 
-## What it is
-A table centerpiece for a small group of strangers (icebreaking) that notices
-who goes **unheard** and tunes the conversation toward a goal the group picks.
-Core insight: track who gets **responded to**, not just who talks most.
+## Handoff for future sessions (November 24)
 
-- **Inputs:** a pressure pad per seat (rest a hand on it while you talk; "touch
-  the hearth to speak", like a talking piece), one I2S mic (speech/energy
-  confirmation only), and 2 buttons (goal, "not helpful").
-- **Outputs:** a servo pointer that turns toward the person to bring in; a
-  12-LED ring (goal color, floor holder, prompt target); a vibration motor in
-  each pad as a private "wrap up" cue that only the speaker feels; a prompt
-  on the laptop screen addressed to a person by name.
-- **Intelligence:** a live who-responded-to-whom graph, goal modes
-  (connect / energize / decide) that change what counts as success and which
-  interventions are allowed, thresholds that adapt to the group's pace, a
-  bandit that learns which interventions work (judged automatically by
-  sensors, overridable by the button), and Claude-generated prompts with an
-  offline fallback.
+Start with the README rehearsal. The December 2 demo is a three-seat icebreaker.
+People hold their seat pads while speaking. After two seats take adjacent turns,
+the centerpiece offers the third seat a brief invitation. A pass is ordinary.
+Describe observed handoffs. Timing alone cannot tell whether a person listened,
+interrupted, agreed, or wanted a turn.
+
+The default app uses `laptop/hearth/handoff.py`. It works offline and consults
+fresh mic energy only to defer an invitation briefly. Button 0 or **New group**
+starts another trio. The browser is the operator console. The experimental
+policy and dashboard metrics are available for comparison via `--experimental`.
+
+**Bench status:** one ESP32 pad has real traces. Other inputs and all physical
+outputs are disabled in the checked-in config. The required Nano pin map has
+compile evidence only. Enable parts after testing the actual wiring. Record the
+board, seat, test and result here when that status changes.
+
+**Next team session:** first run two different pairings with simulated seats,
+then try the same interaction with strangers. Check whether an invitation makes
+space, whether a pass feels natural, and whether the next trio starts fresh.
+Split bench work across pads/Nano, pointer/ring, and software/playtesting.
+Test touch, sound and both physical outputs together on the Nano in room noise.
+Confirm whether grading requires a tactile output alongside visual movement and
+light; the existing motor test in docs/WIRING.md covers pad interference.
+Freeze and film by December 1. The November 9 design in docs/superpowers/specs
+is historical. Revisit extra goals or cloud prompts after the core loop works.
 
 ## Architecture (decided)
 ```
@@ -62,12 +71,12 @@ servo/LEDs/motors <-                                <--S/F/V commands--         
 6. **Mic is secondary.** In a loud room it can't attribute speech. It tracks a
    rolling noise floor and reports "speaking" at 6 dB above it.
    `require_speech` (silent holds don't count) defaults to off.
-7. **Policy:** 25 s warmup, 25 s cooldown between nudges, 60 s before the same
+7. **Experimental policy:** 25 s warmup, 25 s cooldown between nudges, 60 s before the same
    person is targeted again. Wrap-up buzz when a turn exceeds
    max(goal base 30–40 s, 2.5 × the group's median turn), capped at 90 s.
    Thompson sampling over Beta(success, fail) per (goal, intervention), persisted
    to `data/policy_state.json`.
-8. **Prompts:** Claude (`claude-opus-5-5`, effort low, server-side refusal
+8. **Experimental prompts:** Claude (`claude-opus-5-5`, effort low, server-side refusal
    fallback, 4 s hard timeout, no retries). Any failure, slowness, or refusal
    uses the offline bank. **Only names, goal and graph stats are sent, never
    audio or transcripts.** Credentials: `ANTHROPIC_API_KEY` or `ant auth login`.

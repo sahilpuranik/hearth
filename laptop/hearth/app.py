@@ -19,6 +19,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .handoff import Handoff
 from .engine import Engine
 from .policy import GOALS, Policy, PolicyConfig
 from .prompts import PromptGen
@@ -35,12 +36,13 @@ LED_OFFSET = 0
 
 
 class Hub:
-    def __init__(self, names, board=None, use_llm=True, bearings=None, topic=""):
+    def __init__(self, names, board=None, use_llm=True, bearings=None, topic="", handoff=False):
         self.lock = threading.RLock()
+        self.handoff = Handoff() if handoff else None
         self.board = board
         self.eng = Engine(names)
-        self.pol = Policy(self.eng, PolicyConfig(state_path=os.path.join(DATA, "policy_state.json")))
-        self.prompts = PromptGen(use_llm=use_llm, topic=topic)
+        self.pol = Policy(self.eng, PolicyConfig(state_path=None if handoff else os.path.join(DATA, "policy_state.json")))
+        self.prompts = PromptGen(use_llm=use_llm and not handoff, topic=topic)
         self.bearings = bearings or DEFAULT_BEARINGS[: len(names)]
         self.t0 = time.monotonic()
         self.prompt = None        # dict shown on dashboard
@@ -73,12 +75,27 @@ class Hub:
     def button(self, bid):
         with self.lock:
             t = self.now()
+            if self.handoff:
+                if bid == 0:
+                    self.new_group()
+                return
             if bid == 0:
                 self.pol.cycle_goal(t)
                 self.flash_until = t + 1.5
                 self.record("goal", goal=self.pol.goal, src="button")
             elif bid == 1:
                 self.feedback(False)
+
+    def new_group(self):
+        with self.lock:
+            if self.handoff:
+                self.eng = Engine([seat.name for seat in self.eng.seats])
+                self.pol.eng = self.eng
+                self.handoff = Handoff()
+                self.prompt = None
+                self.servo_deg = 135
+                self.log.clear()
+                self.record("new_group")
 
     def feedback(self, good):
         with self.lock:
@@ -129,8 +146,21 @@ class Hub:
         with self.lock:
             t = self.now()
             self.eng.tick(t)
-            for a in self.pol.step(t):
-                self._execute(a, t)
+            if self.handoff:
+                target = self.handoff.invitation(self.eng, t)
+                if target is not None:
+                    self.servo_deg = self.bearings[target]
+                    self.prompt = {"id": len(self.log) + 1, "kind": "invitation", "target": target,
+                                   "text": f"{self.eng.seats[target].name}, want to jump in?", "until": t + 5}
+                    self.log.append(dict(self.prompt))
+                    self.record("invitation", target=target)
+                if self.eng.floor is not None or (self.prompt and t > self.prompt["until"]):
+                    self.prompt = None
+                if self.prompt is None:
+                    self.servo_deg = 135
+            else:
+                for a in self.pol.step(t):
+                    self._execute(a, t)
             if self.prompt and t > self.prompt["until"]:
                 self.prompt = None
         if self.board and time.monotonic() - last_frame[0] > 0.08:
@@ -223,7 +253,7 @@ class Hub:
                 if a:
                     e["outcome"] = a.outcome
             return {
-                **snap,
+                **snap, "handoff": self.handoff is not None,
                 "goal": self.pol.goal, "goals": GOALS,
                 "monologue_s": round(self.pol.monologue_s()),
                 "prompt": self.prompt and {k: self.prompt[k] for k in ("id", "kind", "target", "text")},
@@ -238,7 +268,7 @@ class Hub:
 
 
 def make_handler(hub: Hub):
-    page = open(os.path.join(HERE, "static", "index.html"), "rb").read
+    page = os.path.join(HERE, "static", "index.html")
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -254,7 +284,8 @@ def make_handler(hub: Hub):
 
         def do_GET(self):
             if self.path in ("/", "/index.html"):
-                b = page()  # re-read each time so UI edits show on refresh
+                with open(page, "rb") as dashboard:
+                    b = dashboard.read()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(b)))
@@ -272,7 +303,9 @@ def make_handler(hub: Hub):
             except ValueError:
                 return self._json({"error": "bad json"}, 400)
             p = self.path
-            if p == "/api/pad":
+            if p == "/api/new-group":
+                hub.new_group()
+            elif p == "/api/pad":
                 hub.pad(int(body["seat"]), bool(body["on"]), "sim")
             elif p == "/api/goal":
                 hub.set_goal(body["goal"])
@@ -295,21 +328,25 @@ def make_handler(hub: Hub):
 
 def main():
     ap = argparse.ArgumentParser(prog="python -m hearth")
-    ap.add_argument("--names", default="Ana,Ben,Cy,Dee", help="comma-separated seat names")
+    ap.add_argument("--names", default=None, help="comma-separated seat names")
     ap.add_argument("--port", default=None, help="serial port (default $HEARTH_PORT or wchusbserial210)")
     ap.add_argument("--no-board", action="store_true", help="simulation only")
     ap.add_argument("--no-llm", action="store_true", help="offline prompt bank only")
+    ap.add_argument("--experimental", action="store_true", help="run the original multi-goal policy")
     ap.add_argument("--topic", default="", help="optional context for prompts, e.g. 'ECE M119 demo day'")
     ap.add_argument("--http", type=int, default=8000)
     args = ap.parse_args()
 
-    names = [n.strip() for n in args.names.split(",") if n.strip()]
+    default_names = "Ana,Ben,Cy,Dee" if args.experimental else "Ana,Ben,Cy"
+    names = [n.strip() for n in (args.names or default_names).split(",") if n.strip()]
+    if not 1 <= len(names) <= 4 or (not args.experimental and len(names) != 3):
+        ap.error("use three names for the demo, or one to four with --experimental")
     board = None
     if not args.no_board:
         from .board import Board
 
         board = Board(args.port) if args.port else Board()
-    hub = Hub(names, board=board, use_llm=not args.no_llm, topic=args.topic)
+    hub = Hub(names, board=board, use_llm=not args.no_llm, topic=args.topic, handoff=not args.experimental)
     threading.Thread(target=hub.run, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(hub))
     print(f"HEARTH running: http://localhost:{args.http}   (Ctrl-C to quit)")
