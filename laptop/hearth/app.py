@@ -1,0 +1,325 @@
+"""HEARTH laptop brain: board I/O + engine + policy + prompts + dashboard.
+
+  cd laptop && .venv/bin/python -m hearth                 # real board + sim seats
+  cd laptop && .venv/bin/python -m hearth --no-board      # pure simulation
+  open http://localhost:8000
+
+Seats driven by real pads come from the board; any seat can also be driven
+from the dashboard (click-and-hold a seat, or hold keys 1-4) to simulate
+pads that aren't built yet.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .engine import Engine
+from .policy import GOALS, Policy, PolicyConfig
+from .prompts import PromptGen
+
+HERE = os.path.dirname(__file__)
+DATA = os.path.join(HERE, "..", "..", "data")
+
+GOAL_RGB = {"connect": (255, 120, 20), "energize": (255, 30, 140), "decide": (20, 170, 255)}
+
+# Where each seat sits around the table, in degrees from the servo's 0 position
+# (0..270 reachable by the SG92R). LED pixel for a bearing = bearing/30 + LED_OFFSET.
+DEFAULT_BEARINGS = [0, 90, 180, 270]
+LED_OFFSET = 0
+
+
+class Hub:
+    def __init__(self, names, board=None, use_llm=True, bearings=None, topic=""):
+        self.lock = threading.RLock()
+        self.board = board
+        self.eng = Engine(names)
+        self.pol = Policy(self.eng, PolicyConfig(state_path=os.path.join(DATA, "policy_state.json")))
+        self.prompts = PromptGen(use_llm=use_llm, topic=topic)
+        self.bearings = bearings or DEFAULT_BEARINGS[: len(names)]
+        self.t0 = time.monotonic()
+        self.prompt = None        # dict shown on dashboard
+        self.servo_deg = 135.0
+        self.flash_until = 0.0
+        self.log: list[dict] = []
+        self.sim_held: set[int] = set()
+        self.hw_seats: set[int] = set()
+        self.events_path = os.path.join(DATA, f"session_{time.strftime('%m%d_%H%M%S')}.jsonl")
+        os.makedirs(DATA, exist_ok=True)
+
+    def now(self):
+        return time.monotonic() - self.t0
+
+    def record(self, event, **kw):
+        try:
+            with open(self.events_path, "a") as f:
+                f.write(json.dumps({"t": round(self.now(), 2), "event": event, **kw}) + "\n")
+        except OSError:
+            pass
+
+    # ---------------- inputs ----------------
+    def pad(self, seat, on, source):
+        with self.lock:
+            if source == "hw":
+                self.hw_seats.add(seat)
+            self.eng.pad(seat, on, self.now())
+            self.record("pad", seat=seat, on=on, src=source)
+
+    def button(self, bid):
+        with self.lock:
+            t = self.now()
+            if bid == 0:
+                self.pol.cycle_goal(t)
+                self.flash_until = t + 1.5
+                self.record("goal", goal=self.pol.goal, src="button")
+            elif bid == 1:
+                self.feedback(False)
+
+    def feedback(self, good):
+        with self.lock:
+            a = self.pol.feedback(good, self.now())
+            if a and self.prompt and self.prompt.get("id") == a.id and not good:
+                self.prompt = None   # dismiss a prompt the group didn't like
+            self.record("feedback", good=good, action=a.id if a else None)
+
+    def set_goal(self, g):
+        with self.lock:
+            self.pol.set_goal(g, self.now())
+            self.flash_until = self.now() + 1.5
+            self.record("goal", goal=g, src="ui")
+
+    def set_names(self, names):
+        with self.lock:
+            for s, n in zip(self.eng.seats, names):
+                s.name = (n or s.name)[:16]
+
+    def set_active(self, seat, active):
+        with self.lock:
+            if 0 <= seat < len(self.eng.seats):
+                self.eng.seats[seat].active = bool(active)
+
+    # ---------------- main loop ----------------
+    def run(self):
+        """Never dies: a bug in one tick is logged and the loop carries on."""
+        last_frame = [0.0]
+        while True:
+            try:
+                self._tick(last_frame)
+            except Exception:
+                traceback.print_exc()
+                time.sleep(0.5)
+            time.sleep(0.02)
+
+    def _tick(self, last_frame):
+        if self.board:
+            while not self.board.events.empty():
+                ev = self.board.events.get()
+                if ev[0] == "pad":
+                    self.pad(ev[1], ev[2], "hw")
+                elif ev[0] == "button":
+                    self.button(ev[1])
+                elif ev[0] == "mic":
+                    with self.lock:
+                        self.eng.mic(ev[1], self.now())
+        with self.lock:
+            t = self.now()
+            self.eng.tick(t)
+            for a in self.pol.step(t):
+                self._execute(a, t)
+            if self.prompt and t > self.prompt["until"]:
+                self.prompt = None
+        if self.board and time.monotonic() - last_frame[0] > 0.08:
+            last_frame[0] = time.monotonic()
+            self.board.servo(self.servo_deg)
+            with self.lock:
+                leds = self.render_leds()
+            self.board.frame(leds)
+
+    def _execute(self, a, t):
+        names = [s.name for s in self.eng.seats]
+        self.record("action", kind=a.kind, goal=a.goal, target=a.target, other=a.other, id=a.id)
+        if a.kind == "wrap_up":
+            if self.board:
+                self.board.vibrate(a.target, 2)
+            self.log.append({"id": a.id, "t": round(t), "kind": a.kind, "who": names[a.target],
+                             "text": f"(private buzz in {names[a.target]}'s pad)"})
+            return
+        if a.target is not None:
+            self.servo_deg = max(0, min(270, self.bearings[a.target]))
+        entry = {"id": a.id, "t": round(t), "kind": a.kind, "goal": a.goal,
+                 "who": names[a.target] if a.target is not None else "group",
+                 "text": "…", "src": None, "outcome": None}
+        self.log.append(entry)
+        self.log = self.log[-30:]
+        self.prompt = {"id": a.id, "kind": a.kind, "target": a.target, "text": "…", "until": t + 25}
+        stats = self._stats_line(t)
+
+        def work():
+            text, src = self.prompts.generate(a.kind, a.goal, names, a.target, a.other, stats)
+            with self.lock:
+                a.prompt, a.prompt_source = text, src
+                entry["text"], entry["src"] = text, src
+                if self.prompt and self.prompt["id"] == a.id:
+                    self.prompt.update(text=text, src=src)
+            self.record("prompt", id=a.id, text=text, src=src)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _stats_line(self, t):
+        e = self.eng
+        sh = e.talk_share(t)
+        parts = [f"{s.name}: {round(100 * sh.get(s.idx, 0))}% of talk, answered {s.responses_received}x, "
+                 f"unanswered {s.unanswered}x" for s in e.active_seats()]
+        return "; ".join(parts) + f". Pace {e.pace(t):.1f} turns/min."
+
+    # ---------------- outputs ----------------
+    def render_leds(self):
+        """12 RGB pixels. Base: goal color breathing (faster when energy is low
+        in energize mode). Floor holder: warm white pixel toward them.
+        Active prompt: target pixel pulses; group prompts spin."""
+        t = self.now()
+        g = GOAL_RGB[self.pol.goal]
+        bal = self.eng.balance(t)
+        speed = 1.2 + (2.0 if self.pol.goal == "energize" else 0.0)
+        breath = 0.25 + 0.15 * math.sin(t * speed)
+        base = 0.4 + 0.6 * bal            # unbalanced group -> dimmer, moodier ring
+        px = [tuple(int(c * breath * base) for c in g) for _ in range(12)]
+        if t < self.flash_until:          # goal just changed: full-ring flash
+            return [g] * 12
+
+        def pix(seat):
+            return (round(self.bearings[seat] / 30) + LED_OFFSET) % 12
+
+        if self.eng.floor is not None:
+            px[pix(self.eng.floor)] = (255, 200, 120)
+        p = self.prompt
+        if p:
+            if p["target"] is not None and p["kind"] != "roundup":
+                k = 0.5 + 0.5 * math.sin(t * 6)
+                i = pix(p["target"])
+                px[i] = tuple(int(c * (0.3 + 0.7 * k)) for c in g)
+                px[(i + 1) % 12] = px[(i - 1) % 12] = tuple(int(c * 0.3 * k) for c in g)
+            else:
+                head = int(t * 10) % 12
+                for d in range(4):
+                    px[(head - d) % 12] = tuple(int(c * (1 - d / 4)) for c in g)
+        return px
+
+    # ---------------- dashboard state ----------------
+    def state(self):
+        with self.lock:
+            t = self.now()
+            snap = self.eng.snapshot(t)
+            for s in snap["seats"]:
+                s["bearing"] = self.bearings[s["idx"]]
+                s["hw"] = s["idx"] in self.hw_seats
+            for e in self.log:
+                a = next((h for h in self.pol.history if h.id == e["id"]), None)
+                if a:
+                    e["outcome"] = a.outcome
+            return {
+                **snap,
+                "goal": self.pol.goal, "goals": GOALS,
+                "monologue_s": round(self.pol.monologue_s()),
+                "prompt": self.prompt and {k: self.prompt[k] for k in ("id", "kind", "target", "text")},
+                "servo": self.servo_deg,
+                "leds": ["#%02x%02x%02x" % c for c in self.render_leds()],
+                "log": list(reversed(self.log[-12:])),
+                "learn": self.pol.stats()[self.pol.goal],
+                "board": None if not self.board else {
+                    "connected": self.board.connected, "caps": self.board.caps},
+                "llm": {"on": self.prompts.client is not None, "err": self.prompts.llm_error},
+            }
+
+
+def make_handler(hub: Hub):
+    page = open(os.path.join(HERE, "static", "index.html"), "rb").read
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj, code=200):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                b = page()  # re-read each time so UI edits show on refresh
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            elif self.path == "/api/state":
+                self._json(hub.state())
+            else:
+                self._json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._json({"error": "bad json"}, 400)
+            p = self.path
+            if p == "/api/pad":
+                hub.pad(int(body["seat"]), bool(body["on"]), "sim")
+            elif p == "/api/goal":
+                hub.set_goal(body["goal"])
+            elif p == "/api/names":
+                hub.set_names(body["names"])
+            elif p == "/api/active":
+                hub.set_active(int(body["seat"]), body["active"])
+            elif p == "/api/feedback":
+                hub.feedback(bool(body["good"]))
+            elif p == "/api/button":
+                hub.button(int(body["id"]))
+            elif p == "/api/calibrate" and hub.board:
+                hub.board.recalibrate()
+            else:
+                return self._json({"error": "not found"}, 404)
+            self._json({"ok": True})
+
+    return H
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="python -m hearth")
+    ap.add_argument("--names", default="Ana,Ben,Cy,Dee", help="comma-separated seat names")
+    ap.add_argument("--port", default=None, help="serial port (default $HEARTH_PORT or wchusbserial210)")
+    ap.add_argument("--no-board", action="store_true", help="simulation only")
+    ap.add_argument("--no-llm", action="store_true", help="offline prompt bank only")
+    ap.add_argument("--topic", default="", help="optional context for prompts, e.g. 'ECE M119 demo day'")
+    ap.add_argument("--http", type=int, default=8000)
+    args = ap.parse_args()
+
+    names = [n.strip() for n in args.names.split(",") if n.strip()]
+    board = None
+    if not args.no_board:
+        from .board import Board
+
+        board = Board(args.port) if args.port else Board()
+    hub = Hub(names, board=board, use_llm=not args.no_llm, topic=args.topic)
+    threading.Thread(target=hub.run, daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(hub))
+    print(f"HEARTH running: http://localhost:{args.http}   (Ctrl-C to quit)")
+    print(f"LLM prompts: {'on' if hub.prompts.client else 'OFF (offline bank)'}"
+          + (f" ({hub.prompts.llm_error})" if hub.prompts.llm_error else ""))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

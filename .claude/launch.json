@@ -1,0 +1,23 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hearth",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd laptop && exec .venv/bin/python -m hearth"
+      ],
+      "port": 8000
+    },
+    {
+      "name": "hearth-sim",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd laptop && exec .venv/bin/python -m hearth --no-board"
+      ],
+      "port": 8000
+    }
+  ]
+}

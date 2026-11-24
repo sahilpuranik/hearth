@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HEARTH</title>
+<style>
+  :root {
+    --bg: #14110f; --panel: #1f1a17; --line: #3a312b; --ink: #f3e9df; --dim: #a8988a;
+    --goal: #ff7814; --good: #6fcf8f; --bad: #e0675a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 18px; letter-spacing: .2em; margin: 0; color: var(--goal); }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--line); color: var(--dim); }
+  .pill.ok { color: var(--good); border-color: #2d5a3c; } .pill.warn { color: #e8b04a; border-color: #5a4a2d; }
+  .goals { display: flex; gap: 6px; margin-left: auto; }
+  .goals button { background: none; border: 1px solid var(--line); color: var(--dim); padding: 7px 14px;
+                  border-radius: 8px; cursor: pointer; font: inherit; text-transform: capitalize; }
+  .goals button.on { background: var(--goal); border-color: var(--goal); color: #1a0f05; font-weight: 600; }
+  main { display: grid; grid-template-columns: minmax(320px, 1.1fr) minmax(300px, 1fr); gap: 20px; padding: 20px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 16px; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  #prompt { min-height: 150px; display: flex; flex-direction: column; justify-content: center; }
+  #prompt .text { font-size: 30px; line-height: 1.25; font-weight: 600; }
+  #prompt .meta { color: var(--dim); font-size: 13px; margin-top: 10px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  #prompt.idle .text { color: var(--dim); font-weight: 400; font-size: 20px; }
+  .fb button { background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 8px; padding: 4px 10px; cursor: pointer; font: inherit; }
+  svg { width: 100%; height: auto; display: block; touch-action: none; user-select: none; }
+  .seat { cursor: pointer; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 14px; }
+  .stat { background: #18140f; border-radius: 10px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 20px; } .stat span { color: var(--dim); font-size: 12px; }
+  .right { display: flex; flex-direction: column; gap: 16px; }
+  h2 { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+  #log div { display: flex; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  #log div:first-child { border-top: 0; }
+  #log .k { color: var(--goal); min-width: 74px; } #log .o { margin-left: auto; white-space: nowrap; }
+  .bar { height: 8px; border-radius: 4px; background: #2a231e; overflow: hidden; margin: 4px 0 8px; }
+  .bar i { display: block; height: 100%; background: var(--goal); }
+  .names { display: flex; gap: 6px; flex-wrap: wrap; }
+  .names input { width: 90px; background: #18140f; border: 1px solid var(--line); color: var(--ink); border-radius: 6px; padding: 5px 7px; font: inherit; }
+  .hint { color: var(--dim); font-size: 12px; margin-top: 8px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .small { background: none; border: 1px solid var(--line); color: var(--dim); border-radius: 6px; padding: 5px 9px; cursor: pointer; font: inherit; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>HEARTH</h1>
+  <span id="board" class="pill">board: …</span>
+  <span id="llm" class="pill">prompts: …</span>
+  <span id="clock" class="pill">0:00</span>
+  <div class="goals" id="goals"></div>
+</header>
+<main>
+  <section class="card">
+    <svg id="table" viewBox="0 0 500 500"></svg>
+    <div class="stats">
+      <div class="stat"><b id="sBal">–</b><span>balance</span></div>
+      <div class="stat"><b id="sCon">–</b><span>connected</span></div>
+      <div class="stat"><b id="sPace">–</b><span>turns / min</span></div>
+      <div class="stat"><b id="sMic">–</b><span>mic dB (floor)</span></div>
+    </div>
+    <p class="hint">Simulate a pad: press and hold a seat, or hold keys <b>1–4</b>. Arrows = "B responded to A"; thicker = more often.
+      The ring around a seat fills as that person goes unheard. Ⓗ = real hardware pad.</p>
+  </section>
+  <section class="right">
+    <div id="prompt" class="card idle"><div class="text">Listening…</div><div class="meta"></div></div>
+    <div class="card"><h2>Interventions</h2><div id="log"></div></div>
+    <div class="card">
+      <h2>What's working (this goal)</h2><div id="learn"></div>
+      <h2 style="margin-top:14px">Seats</h2>
+      <div class="names" id="names"></div>
+      <div class="row" style="margin-top:10px">
+        <button class="small" id="cal">Recalibrate pads</button>
+        <button class="small" id="btn0">Goal button</button>
+        <button class="small" id="btn1">"Not helpful" button</button>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const post = (u, b) => fetch(u, {method: "POST", body: JSON.stringify(b || {})});
+const GOALC = {connect: "#ff7814", energize: "#ff1e8c", decide: "#14aaff"};
+let S = null, namesBuilt = false;
+const held = new Set();
+
+function pos(bearing, r) {           // servo 135 deg = straight up on screen
+  const a = (bearing - 135) * Math.PI / 180;
+  return [250 + r * Math.sin(a), 250 - r * Math.cos(a)];
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+function setPad(seat, on) {
+  if (on === held.has(seat)) return;
+  on ? held.add(seat) : held.delete(seat);
+  post("/api/pad", {seat, on});
+}
+
+function drawTable() {
+  const g = GOALC[S.goal], R = 175;
+  let h = "";
+  // LED ring preview
+  S.leds.forEach((c, i) => {
+    const [x, y] = pos(i * 30, 62);
+    h += `<circle cx="${x}" cy="${y}" r="7" fill="${c}" stroke="#000" stroke-opacity=".4"/>`;
+  });
+  // response edges
+  const maxN = Math.max(1, ...S.edges.map(e => e.n));
+  S.edges.forEach(e => {
+    const a = S.seats[e.from], b = S.seats[e.to];
+    const [x1, y1] = pos(a.bearing, R - 40), [x2, y2] = pos(b.bearing, R - 40);
+    const mx = (x1 + x2) / 2 + (y2 - y1) * 0.18, my = (y1 + y2) / 2 - (x2 - x1) * 0.18;
+    h += `<path d="M${x1},${y1} Q${mx},${my} ${x2},${y2}" fill="none" stroke="${g}" stroke-opacity="${0.25 + 0.6 * e.n / maxN}"
+           stroke-width="${1.5 + 5 * e.n / maxN}" marker-end="url(#arr)"/>`;
+  });
+  // servo pointer
+  const [px, py] = pos(S.servo, 110);
+  h += `<line x1="250" y1="250" x2="${px}" y2="${py}" stroke="#f3e9df" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="250" cy="250" r="12" fill="#2a231e" stroke="#f3e9df" stroke-width="2"/>`;
+  // seats
+  S.seats.forEach(s => {
+    const [x, y] = pos(s.bearing, R), floor = S.floor === s.idx;
+    const u = Math.min(1, s.unheard), circ = 2 * Math.PI * 40;
+    const op = s.active ? 1 : 0.3;
+    h += `<g class="seat" data-seat="${s.idx}" opacity="${op}">
+      <circle cx="${x}" cy="${y}" r="40" fill="${floor ? g : "#2a231e"}" stroke="${s.hand ? "#f3e9df" : "#3a312b"}" stroke-width="${s.hand ? 3 : 1.5}"/>
+      <circle cx="${x}" cy="${y}" r="46" fill="none" stroke="#e8b04a" stroke-width="4" stroke-opacity=".85"
+              stroke-dasharray="${u * circ * 1.15} 999" transform="rotate(-90 ${x} ${y})"/>
+      <text x="${x}" y="${y - 4}" text-anchor="middle" fill="${floor ? "#1a0f05" : "#f3e9df"}" font-size="15" font-weight="600">${esc(s.name)}${s.hw ? " Ⓗ" : ""}</text>
+      <text x="${x}" y="${y + 14}" text-anchor="middle" fill="${floor ? "#1a0f05" : "#a8988a"}" font-size="11">${Math.round(s.share * 100)}% · ${s.turns}t</text>
+    </g>`;
+  });
+  $("table").innerHTML = `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+     <path d="M0,0 L10,5 L0,10 z" fill="${g}"/></marker></defs>` + h;
+}
+
+function render() {
+  document.documentElement.style.setProperty("--goal", GOALC[S.goal]);
+  $("goals").innerHTML = S.goals.map(g => `<button class="${g === S.goal ? "on" : ""}" data-goal="${g}">${g}</button>`).join("");
+  const b = S.board;
+  $("board").textContent = !b ? "board: simulation only" : b.connected ? `board: ${b.caps.board || "?"} · ${b.caps.pads ?? "?"} pad(s)` : "board: disconnected";
+  $("board").className = "pill " + (!b ? "" : b.connected ? "ok" : "warn");
+  $("llm").textContent = S.llm.on ? "prompts: Claude + offline" : "prompts: offline bank";
+  $("llm").className = "pill " + (S.llm.on ? "ok" : "warn");
+  $("llm").title = S.llm.err || "";
+  $("clock").textContent = `${Math.floor(S.t / 60)}:${String(Math.floor(S.t % 60)).padStart(2, "0")}`;
+  $("sBal").textContent = Math.round(S.balance * 100) + "%";
+  $("sCon").textContent = Math.round(S.connected * 100) + "%";
+  $("sPace").textContent = S.pace.toFixed(1);
+  $("sMic").textContent = S.mic_db == null ? "–" : `${S.mic_db.toFixed(0)} (${S.noise_db.toFixed(0)})`;
+  drawTable();
+
+  const p = S.prompt, el = $("prompt");
+  if (p) {
+    el.className = "card";
+    el.querySelector(".text").textContent = p.text;
+    el.querySelector(".meta").innerHTML = `<span>${p.kind}</span><span class="fb">
+      <button onclick="post('/api/feedback',{good:true})">👍 helped</button>
+      <button onclick="post('/api/feedback',{good:false})">👎 not helpful</button></span>`;
+  } else {
+    el.className = "card idle";
+    el.querySelector(".text").textContent = S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…";
+    el.querySelector(".meta").textContent = `goal: ${S.goal} · wrap-up buzz after ${S.monologue_s}s`;
+  }
+  $("log").innerHTML = S.log.map(e => `<div><span class="k">${e.kind}</span><span>${esc(e.text)}${e.src ? ` <i style="color:var(--dim)">(${e.src})</i>` : ""}</span>
+    <span class="o">${e.outcome === "success" ? "✅" : e.outcome === "fail" ? "❌" : e.kind === "wrap_up" ? "📳" : "…"}</span></div>`).join("")
+    || `<div style="color:var(--dim)">Nothing yet. HEARTH waits ~25 s before nudging.</div>`;
+  $("learn").innerHTML = Object.entries(S.learn).map(([k, v]) =>
+    `<div style="font-size:13px">${k} <span style="color:var(--dim)">· ${Math.round(v.p * 100)}% (${Math.round(v.a + v.b - 2)} tries)</span></div>
+     <div class="bar"><i style="width:${v.p * 100}%"></i></div>`).join("");
+  if (!namesBuilt) {
+    namesBuilt = true;
+    $("names").innerHTML = S.seats.map(s => `<input value="${esc(s.name)}" data-i="${s.idx}" title="seat ${s.idx + 1}">`).join("");
+    $("names").onchange = () => post("/api/names", {names: [...$("names").querySelectorAll("input")].map(i => i.value)});
+  }
+}
+
+async function loop() {
+  try { S = await (await fetch("/api/state")).json(); render(); } catch (e) { $("board").textContent = "laptop app not running"; }
+  setTimeout(loop, 150);
+}
+loop();
+
+$("goals").onclick = e => { const g = e.target.dataset.goal; if (g) post("/api/goal", {goal: g}); };
+$("cal").onclick = () => post("/api/calibrate");
+$("btn0").onclick = () => post("/api/button", {id: 0});
+$("btn1").onclick = () => post("/api/button", {id: 1});
+$("table").addEventListener("pointerdown", e => {
+  const g = e.target.closest(".seat"); if (!g) return;
+  const seat = +g.dataset.seat; setPad(seat, true);
+  const up = () => { setPad(seat, false); window.removeEventListener("pointerup", up); };
+  window.addEventListener("pointerup", up);
+});
+addEventListener("keydown", e => { const n = +e.key; if (n >= 1 && n <= 4 && !e.repeat && e.target.tagName !== "INPUT") setPad(n - 1, true); });
+addEventListener("keyup", e => { const n = +e.key; if (n >= 1 && n <= 4 && e.target.tagName !== "INPUT") setPad(n - 1, false); });
+</script>
+</body>
+</html>
