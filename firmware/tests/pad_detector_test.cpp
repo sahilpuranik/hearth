@@ -121,6 +121,37 @@ int main(int argc, char** argv) {
     for (auto& e : ev) if (e.e == 1 && e.t >= 9000 && e.t < 9300) sawLate = true;
     CHECK(sawLate, "contact glitches: later resting hand still detected");
   }
+  {  // 10. BENCH 11/25: release dip, then slow recovery climbing +500 over 3 s.
+     //     Old detector read the climb as a hand and stuck ON (yellow/white pad).
+    PadDetector d;
+    auto ev = run([](uint32_t t) {
+      if (t < 2000) return (int)(2820 + 30 * noise());
+      if (t < 4000) return 4094;                                         // press
+      if (t < 4600) return (int)(2300 + 30 * noise());                   // release dip
+      if (t < 7600) return (int)(2300 + (t - 4600) * 0.22 + 30 * noise()); // climbs to ~2960
+      if (t < 12000) return (int)(2970 + 30 * noise());
+      if (t < 14000) return 4094;                                        // next press
+      return (int)(2970 + 30 * noise());
+    }, 17000, d);
+    CHECK(ev.size() == 4 && ev[1].e == -1 && ev[1].t < 4500, "slow recovery: no false ON after release");
+    CHECK(ev.size() == 4 && ev[2].e == 1 && ev[2].t >= 12000 && ev[2].t < 12200 && ev[3].e == -1,
+          "slow recovery: next press ON and OFF");
+  }
+  {  // 11. BENCH 11/25: pad settles ~350 higher after a press than before it
+     //     (green/orange). Release must still be seen, with no re-trigger.
+    PadDetector d;
+    auto ev = run([](uint32_t t) {
+      if (t < 2000) return (int)(1250 + 40 * noise());
+      if (t < 5000) return 4094;
+      return (int)(1600 + 40 * noise());
+    }, 15000, d);
+    CHECK(ev.size() == 2 && ev[1].e == -1 && ev[1].t < 5400, "post-press rest shift +350: one clean release");
+  }
+  {  // 12. slow pressure creep (not a hand landing) does not trigger ON
+    PadDetector d;
+    auto ev = run([](uint32_t t) { return (int)(1700 + (t < 20000 ? t * 0.04 : 800) + 30 * noise()); }, 30000, d);
+    CHECK(ev.empty(), "slow +800 creep over 20 s: no ON");
+  }
   std::printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
   return failures ? 1 : 0;
 }

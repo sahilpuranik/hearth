@@ -22,6 +22,19 @@
 //     wiggling a hand briefly broke contact (reading ~14) and releases
 //     undershoot to ~1100 for ~0.5 s. A fast-follow baseline chased those
 //     dips to ~350 and the pad got stuck ON. Regression tests 8 and 9 cover it.
+//
+// Three-pad bench (11/25): after a release dip these pads RECOVER SLOWLY,
+// climbing 400-500 counts over seconds, and one pad settled ~350 higher after
+// a press than before it. The old rules read the slow climb as a hand and,
+// with the baseline frozen while ON, the pad stayed stuck ON. So:
+//   - ON needs a FAST rise (>= riseDelta within riseWindowMs). Hands land in
+//     ~100 ms; recovery creep does not.
+//   - While idle, a reading above the learn band that is NOT a fast rise is
+//     recovery: the baseline follows it (recoverTauMs).
+//   - At ON the baseline is re-anchored to the pre-press level.
+//   - While ON, a fast drop of >= riseDelta that lands below the ON line also
+//     releases (pad settled higher than its old baseline).
+// Regression tests 10-12 cover it.
 #pragma once
 #include <stdint.h>
 
@@ -35,6 +48,9 @@ struct PadConfig {
   int learnBand = 200;          // only creep when within this band of baseline
   float dropTauMs = 1500.0f;    // follow-down time constant when reading < baseline
   int glitchFloor = 600;        // readings below this are contact glitches: don't learn
+  int riseDelta = 300;          // a hand must change the reading this much...
+  uint32_t riseWindowMs = 500;  // ...within this window (touch or release edge)
+  float recoverTauMs = 2000.0f; // follow slow upward recovery while idle
 };
 
 class PadDetector {
@@ -49,34 +65,44 @@ class PadDetector {
       filt_ = baseline_ = (float)raw;
       lastMs_ = nowMs;
       started_ = true;
+      push(nowMs);
       return NONE;
     }
     uint32_t dt = nowMs - lastMs_;
     lastMs_ = nowMs;
     raw_ = raw;
     filt_ += cfg_.filterAlpha * ((float)raw - filt_);
+    float lo, hi;
+    recentRange(nowMs, lo, hi);  // over the window BEFORE this sample
+    push(nowMs);
     float delta = filt_ - baseline_;
 
     if (!on_) {
-      if (filt_ >= cfg_.glitchFloor) {  // learn baseline only from plausible readings
-        float tau = delta < 0 ? cfg_.dropTauMs : (delta < cfg_.learnBand ? cfg_.driftTauMs : 0);
+      bool fastRise = filt_ - lo >= cfg_.riseDelta;
+      if (!pending_ && filt_ >= cfg_.glitchFloor) {  // learn only from plausible, idle readings
+        float tau = delta < 0 ? cfg_.dropTauMs
+                  : delta < cfg_.learnBand ? cfg_.driftTauMs
+                  : fastRise ? 0 : cfg_.recoverTauMs;
         if (tau > 0) {
           float k = (float)dt / tau;
           if (k > 1) k = 1;
           baseline_ += k * (filt_ - baseline_);
+          delta = filt_ - baseline_;
         }
       }
-      if (delta > cfg_.onDelta) {
-        if (!pending_) { pending_ = true; pendingSince_ = nowMs; }
+      if (delta > cfg_.onDelta && (pending_ || fastRise)) {
+        if (!pending_) { pending_ = true; pendingSince_ = nowMs; preLevel_ = lo; }
         if (nowMs - pendingSince_ >= cfg_.onHoldMs) {
           on_ = true; pending_ = false; onSince_ = pendingSince_;
+          if (preLevel_ > baseline_ && preLevel_ >= cfg_.glitchFloor) baseline_ = preLevel_;
           return ON;
         }
       } else {
         pending_ = false;
       }
     } else {
-      if (delta < cfg_.offDelta) {
+      bool fastFall = delta < cfg_.onDelta && hi - filt_ >= cfg_.riseDelta;
+      if (delta < cfg_.offDelta || fastFall) {
         if (!pending_) { pending_ = true; pendingSince_ = nowMs; }
         if (nowMs - pendingSince_ >= cfg_.offHoldMs) {
           on_ = false; pending_ = false;
@@ -90,7 +116,7 @@ class PadDetector {
   }
 
   // Force re-learning the baseline from the current reading (laptop "C" cmd).
-  void recalibrate() { baseline_ = filt_; on_ = false; pending_ = false; }
+  void recalibrate() { baseline_ = filt_; on_ = false; pending_ = false; n_ = 0; }
 
   bool isOn() const { return on_; }
   int raw() const { return raw_; }
@@ -99,7 +125,28 @@ class PadDetector {
   uint32_t onSince() const { return onSince_; }
 
  private:
+  // Short history of filtered readings for edge (rise/fall) detection.
+  static const int HIST = 64;  // >= riseWindowMs / sample period (10 ms)
+  float hist_[HIST];
+  uint32_t histMs_[HIST];
+  int head_ = 0, n_ = 0;
+  void push(uint32_t nowMs) {
+    hist_[head_] = filt_; histMs_[head_] = nowMs;
+    head_ = (head_ + 1) % HIST;
+    if (n_ < HIST) n_++;
+  }
+  void recentRange(uint32_t nowMs, float& lo, float& hi) const {
+    lo = hi = filt_;
+    for (int i = 0; i < n_; i++) {
+      int j = (head_ - 1 - i + HIST) % HIST;
+      if (nowMs - histMs_[j] > cfg_.riseWindowMs) break;
+      if (hist_[j] < lo) lo = hist_[j];
+      if (hist_[j] > hi) hi = hist_[j];
+    }
+  }
+
   PadConfig cfg_;
+  float preLevel_ = 0;
   bool started_ = false, on_ = false, pending_ = false;
   float filt_ = 0, baseline_ = 0;
   int raw_ = 0;

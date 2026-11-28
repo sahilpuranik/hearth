@@ -21,7 +21,9 @@ static Servo servo;
 static float servoPos = 135, servoTarget = 135;
 static uint32_t servoSettledAt = 0;
 static bool servoActive = false;
-const float SERVO_DEG_PER_S = 120;
+// 60 deg/s (was 120): on 11/25 a 135->0 swing at 120 deg/s reset the board's
+// USB when servo and board shared one hub. Slower = smaller current surge.
+const float SERVO_DEG_PER_S = 60;
 
 static void servoWriteUs(int us) {
 #if HAS_SERVO
@@ -41,8 +43,9 @@ static void servoBegin() {
 }
 
 static void servoSet(float deg) {
-  if (deg < 0) deg = 0;
-  if (deg > 270) deg = 270;
+  // Stay off the mechanical end stops: a stalled servo draws its max current.
+  if (deg < SERVO_MIN_DEG) deg = SERVO_MIN_DEG;
+  if (deg > SERVO_MAX_DEG) deg = SERVO_MAX_DEG;
   servoTarget = deg;
   servoActive = true;
 }

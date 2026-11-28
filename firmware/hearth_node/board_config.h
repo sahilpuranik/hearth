@@ -11,10 +11,10 @@
 
 // ---------------- how many parts are wired right now ----------------
 #ifndef NUM_PADS
-#define NUM_PADS 1        // pads wired, seat 0..NUM_PADS-1
+#define NUM_PADS 3        // pads wired, seat 0..NUM_PADS-1
 #endif
 #ifndef HAS_SERVO
-#define HAS_SERVO 0
+#define HAS_SERVO 1
 #endif
 #ifndef HAS_LEDS
 #define HAS_LEDS 0
@@ -29,6 +29,8 @@
 #define NUM_BUTTONS 0
 #endif
 
+#define SERVO_MIN_DEG 20   // S commands are clamped here, clear of the end stops
+#define SERVO_MAX_DEG 250
 #define LED_COUNT 12
 #define LED_MAX_BRIGHTNESS 70   // of 255; keeps 12 LEDs < ~250 mA on the power bank
 #define VIBE_DUTY 160           // of 255; coin motors are 3V parts on a 5V supply
@@ -39,10 +41,10 @@
 // ADC2 pins (13,14,25-27) are fine because we never start WiFi.
 #define BOARD_NAME "esp32wrover"
 #define ADC_BITS 12
-static const int PAD_PINS[4]    = {32, 33, 34, 35};   // ADC1; 34/35 input-only (fine)
+static const int PAD_PINS[4]    = {32, 33, 14, 15};   // camera left installed: 34/35 are camera pins; 14/15 are ADC2 (no WiFi, fine)
 static const int VIBE_PINS[4]   = {18, 19, 21, 4};    // -> NPN base via 1k
-static const int BUTTON_PINS[2] = {13, 14};           // to GND, internal pull-up
-#define SERVO_PIN 23
+static const int BUTTON_PINS[2] = {2, 0};            // to GND, internal pull-up (13 reserved for servo, 14 is pad 3)
+#define SERVO_PIN 13   // 23 is a camera pin (camera left installed)
 #define LED_PIN   22                                  // -> 74AHCT125 -> ring DIN
 #define MIC_SCK   26
 #define MIC_WS    25

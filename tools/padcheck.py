@@ -3,6 +3,10 @@
 
   python3 tools/padcheck.py            # seat 0
   python3 tools/padcheck.py --seat 2   # after wiring pad 2 (set NUM_PADS >= 3)
+  python3 tools/padcheck.py --seat 1 --label "green wire"   # spoken pad name
+  python3 tools/padcheck.py --identify "green" "red" "yellow"  # which seat is which
+
+Events on other seats during a check are reported as crosstalk (a FAIL).
 
 The Mac speaks each instruction (macOS `say`), records the board's P events,
 and grades each step. Run this for EVERY new pad before trusting it.
@@ -28,7 +32,7 @@ STEPS = [
     ("Hands off the pad.", 5, ("none",)),
     ("Rest your hand lightly on the pad, and keep it there.", 5, ("on",)),
     ("Lift.", 3, ("off",)),
-    ("Three quick taps. Now.", 5, ("taps", 3)),
+    ("Three taps, about one per second. Now.", 6, ("taps", 3)),
     ("Press firmly and hold.", 3, ("on",)),
     ("Lift.", 3, ("off",)),
     ("Rest your hand and wiggle it around, but keep it on the pad.", 6, ("on",)),
@@ -60,14 +64,7 @@ def grade(exp, evs):
     return False
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-p", "--port", default=DEFAULT_PORT)
-    ap.add_argument("--seat", type=int, default=0)
-    ap.add_argument("--grace", type=float, default=0.8, help="s after each cue before counting")
-    args = ap.parse_args()
-
-    port = open_port(args.port)
+def wait_hello(port):
     # opening the port resets the ESP32; wait for HELLO, then let baseline settle
     t_end = time.time() + 6
     hello = None
@@ -78,18 +75,76 @@ def main():
         time.sleep(0.02)
     print(hello or "(no HELLO seen; continuing)")
     time.sleep(1.5)
+
+
+def identify(port, labels):
+    """Speak 'press the <label> pad', note which seat turns ON. Prints a map."""
+    found = {}
+    for label in labels:
+        print(f"[press the {label} pad]")
+        proc = say(f"Press and hold the {label} pad.")
+        seats = []
+        until = time.time() + 5
+        while time.time() < until:
+            for ln in port.read_lines():
+                p = ln.split()
+                if p and p[0] == "P" and len(p) >= 3 and p[2] == "1":
+                    seats.append(int(p[1]))
+                    print(f"    seat {p[1]} ON")
+            time.sleep(0.005)
+        if proc:
+            proc.wait()
+        say("Lift.").wait()
+        time.sleep(1.5)
+        port.read_lines()
+        found[label] = sorted(set(seats))
+    say("Done.")
+    print("\nMAP")
+    ok = True
+    for label, seats in found.items():
+        good = len(seats) == 1
+        ok &= good
+        print(f"  {'OK  ' if good else 'FAIL'}  {label:<20} -> seat {seats if seats else 'none'}")
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-p", "--port", default=DEFAULT_PORT)
+    ap.add_argument("--seat", type=int, default=0)
+    ap.add_argument("--label", help="spoken pad name, e.g. 'green wire'")
+    ap.add_argument("--identify", nargs="+", metavar="LABEL",
+                    help="map spoken pad names to seats instead of grading one")
+    ap.add_argument("--grace", type=float, default=0.8, help="s after each cue before counting")
+    args = ap.parse_args()
+
+    port = open_port(args.port)
+    wait_hello(port)
+    if args.identify:
+        ok = identify(port, args.identify)
+        port.close()
+        sys.exit(0 if ok else 1)
+    if args.label:
+        say(f"Checking the {args.label} pad.").wait()
     port.write_line("RAW 1")
     os.makedirs("data", exist_ok=True)
     csv_path = f"data/padcheck_seat{args.seat}_{time.strftime('%m%d_%H%M%S')}.csv"
     csv = open(csv_path, "w")
 
+    crosstalk = []
+
     def pump(until, bucket):
         while time.time() < until:
             for ln in port.read_lines():
                 p = ln.split()
+                if not p:
+                    continue
                 if p[0] == "P" and len(p) >= 3 and int(p[1]) == args.seat:
                     bucket.append((time.time(), int(p[2])))
                     print(f"    {'ON ' if p[2] == '1' else 'OFF'}")
+                elif p[0] == "P" and len(p) >= 3:
+                    crosstalk.append(int(p[1]))
+                    print(f"    (seat {p[1]} {'ON' if p[2] == '1' else 'OFF'}: crosstalk)")
                 elif p[0] == "R" and len(p) >= 2 + 3 * (args.seat + 1):
                     csv.write(f"{p[1]},{p[2 + 3 * args.seat]}\n")
             time.sleep(0.005)
@@ -97,6 +152,8 @@ def main():
     results = []
     carry = []
     for text, secs, exp in STEPS:
+        if args.label:
+            text = text.replace("the pad", f"the {args.label} pad")
         print(f"[{text}]")
         proc = say(text)
         start = time.time()
@@ -123,6 +180,9 @@ def main():
         ok_all &= ok
         seq = "".join("^" if e == 1 else "v" for e in evs) or "-"
         print(f"  {'PASS' if ok else 'FAIL'}  {text:<62} events: {seq}")
+    if crosstalk:
+        ok_all = False
+        print(f"  FAIL  crosstalk: other seats fired {len(crosstalk)} events (seats {sorted(set(crosstalk))})")
     print(f"\n{'ALL PASS' if ok_all else 'SOME STEPS FAILED'}   raw trace: {csv_path}")
     sys.exit(0 if ok_all else 1)
 
