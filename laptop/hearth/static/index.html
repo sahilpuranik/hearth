@@ -147,7 +147,9 @@ function render() {
   const b = S.board;
   $("board").textContent = !b ? "board: simulation only" : b.connected ? `board: ${b.caps.board || "?"} · ${b.caps.pads ?? "?"} pad(s)` : "board: disconnected";
   $("board").className = "pill " + (!b ? "" : b.connected ? "ok" : "warn");
-  $("llm").textContent = S.llm.on ? "prompts: Claude + offline" : "prompts: offline bank";
+  $("llm").textContent = S.handoff
+    ? (S.llm.on ? `Claude advisor: on (${S.llm.ok}/${S.llm.calls} ok)` : "Claude advisor: off · local only")
+    : (S.llm.on ? "prompts: Claude + offline" : "prompts: offline bank");
   $("llm").className = "pill " + (S.llm.on ? "ok" : "warn");
   $("llm").title = S.llm.err || "";
   $("clock").textContent = `${Math.floor(S.t / 60)}:${String(Math.floor(S.t % 60)).padStart(2, "0")}`;
@@ -156,9 +158,9 @@ function render() {
   $("sPace").textContent = S.pace.toFixed(1);
   $("sMic").textContent = S.mic_db == null ? "–" : `${S.mic_db.toFixed(0)} (${S.noise_db.toFixed(0)})`;
   $("newGroup").hidden = !S.handoff;
-  for (const id of ["goals", "llm", "btn0", "btn1", "learn"]) $(id).hidden = S.handoff;
-  $("learn").previousElementSibling.hidden = S.handoff;
+  for (const id of ["goals", "btn0", "btn1"]) $(id).hidden = S.handoff;
   if (S.handoff) $("instructions").textContent = "Hold a seat or a key (1–3) while talking. Arrows show nearby turns. An invitation is optional.";
+  $("learn").previousElementSibling.textContent = S.handoff ? "Invitation styles (learned across groups)" : "What's working (this goal)";
   drawTable();
 
   const p = S.prompt, el = $("prompt");
@@ -173,11 +175,17 @@ function render() {
     el.querySelector(".text").textContent = S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…";
     el.querySelector(".meta").textContent = `goal: ${S.goal} · wrap-up buzz after ${S.monologue_s}s`;
   }
-  if (S.handoff) el.querySelector(".meta").textContent = p ? "Optional opening" : "Three-seat handoff";
+  if (S.handoff) el.querySelector(".meta").textContent = p
+    ? `${p.style === "glow" ? "soft glow" : "point + pulse"} · ${p.src === "claude" ? "Claude" : "local"} · ${p.why}`
+    : "Three-seat handoff";
   $("log").innerHTML = S.log.map(e => `<div><span class="k">${e.kind}</span><span>${esc(e.text)}${e.src ? ` <i style="color:var(--dim)">(${e.src})</i>` : ""}</span>
     <span class="o">${e.outcome === "success" ? "✅" : e.outcome === "fail" ? "❌" : e.kind === "wrap_up" ? "📳" : "…"}</span></div>`).join("")
     || (S.handoff ? "Waiting for a handoff." : "Waiting for a nudge.");
-  $("learn").innerHTML = Object.entries(S.learn).map(([k, v]) =>
+  $("learn").innerHTML = S.handoff ? Object.entries(S.styles).map(([k, v]) => {
+      const n = v.taken + v.passed, r = n ? v.taken / n : 0;
+      return `<div style="font-size:13px">${k} <span style="color:var(--dim)">· taken ${v.taken}/${n}</span></div>
+     <div class="bar"><i style="width:${r * 100}%"></i></div>`; }).join("")
+    : Object.entries(S.learn).map(([k, v]) =>
     `<div style="font-size:13px">${k} <span style="color:var(--dim)">· ${Math.round(v.p * 100)}% (${Math.round(v.a + v.b - 2)} tries)</span></div>
      <div class="bar"><i style="width:${v.p * 100}%"></i></div>`).join("");
   if (!namesBuilt) {

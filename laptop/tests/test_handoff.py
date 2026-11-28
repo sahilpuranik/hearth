@@ -5,7 +5,7 @@ from hearth.app import Hub
 
 class HandoffTest(unittest.TestCase):
     def setUp(self):
-        self.hub = Hub(["A", "B", "C"], handoff=True)
+        self.hub = Hub(["A", "B", "C"], handoff=True, use_llm=False, persist=False)
         self.hub.record = lambda *args, **kwargs: None
         self.clock = 0
         self.hub.now = lambda: self.clock
@@ -45,3 +45,102 @@ class HandoffTest(unittest.TestCase):
         self.hub.eng.mic(-20, 9)
         self.tick(9)
         self.assertEqual(self.hub.prompt["target"], 2)
+
+
+class FakeAdvisor:
+    def __init__(self, advice=None):
+        self.advice, self.requests = advice, []
+
+    def get(self, target, now):
+        return self.advice if self.advice and self.advice["target"] == target else None
+
+    def request(self, target, summary):
+        self.requests.append((target, summary))
+        return True
+
+    def reset(self):
+        pass
+
+
+class AdaptiveTest(HandoffTest):
+    def turn(self, seat, start, end):
+        self.tick(start)
+        self.hub.pad(seat, True, "sim")
+        self.tick(end)
+        self.hub.pad(seat, False, "sim")
+
+    def test_slow_group_waits_longer(self):
+        self.turn(0, 1, 3)
+        self.turn(1, 6, 8)          # 3 s pause before answering
+        self.tick(10.5)             # 2.5 s: a fast group would be invited by now
+        self.assertIsNone(self.hub.prompt)
+        self.tick(11.2)
+        self.assertEqual(self.hub.prompt["target"], 2)
+
+    def test_pass_is_learned_and_softened(self):
+        self.pair(0, 1)
+        self.tick(8)
+        style = self.hub.prompt["style"]
+        # A grabs the floor instead of C: that resolves the offer as a pass
+        for start, seat in [(12, 0), (15, 1)]:
+            self.turn(seat, start, start + 2)
+        self.assertEqual(self.hub.log[-1]["outcome"], "fail")
+        self.assertEqual(self.hub.learner.summary()[style]["passed"], 1)
+        self.assertEqual(self.hub.handoff.passes(2), 1)
+        self.tick(19)               # a new exchange, but C is still cooling down
+        self.assertIsNone(self.hub.prompt)
+        # after the cooldown, a new exchange re-offers it softly
+        for start, seat in [(40, 0), (43, 1)]:
+            self.turn(seat, start, start + 2)
+        self.tick(47)
+        self.assertEqual(self.hub.prompt["target"], 2)
+        self.assertEqual(self.hub.prompt["style"], "glow")
+        self.assertEqual(self.hub.servo_deg, 135)   # glow does not turn the servo
+
+    def test_take_counts_as_success(self):
+        self.pair(0, 1)
+        self.tick(8)
+        style = self.hub.prompt["style"]
+        self.hub.pad(2, True, "sim")
+        self.tick(8.2)
+        self.assertEqual(self.hub.log[-1]["outcome"], "success")
+        self.assertEqual(self.hub.learner.summary()[style]["taken"], 1)
+
+    def test_learner_survives_new_group(self):
+        self.pair(0, 1)
+        self.tick(8)
+        self.tick(16)
+        before = self.hub.learner.summary()
+        self.hub.new_group()
+        self.assertEqual(self.hub.learner.summary(), before)
+        self.assertEqual(self.hub.handoff.passes(2), 0)
+
+    def test_claude_advice_used_and_requested(self):
+        fake = FakeAdvisor({"target": 2, "style": "point", "line": "C, which would you pick?", "why": "direct suits them"})
+        self.hub.advisor = self.hub.handoff.advisor = fake
+        self.pair(0, 1)
+        self.assertTrue(fake.requests and fake.requests[0][0] == 2)
+        self.assertNotIn("transcript", fake.requests[0][1].lower())
+        self.tick(8)
+        p = self.hub.prompt
+        self.assertEqual((p["src"], p["style"], p["text"]), ("claude", "point", "C, which would you pick?"))
+        self.assertEqual(self.hub.servo_deg, self.hub.bearings[2])
+        self.assertIn("direct suits them", p["why"])
+
+    def test_no_advice_falls_back_locally(self):
+        self.hub.advisor = self.hub.handoff.advisor = FakeAdvisor(None)
+        self.pair(0, 1)
+        self.tick(8)
+        self.assertEqual(self.hub.prompt["src"], "local")
+        self.assertIn(self.hub.prompt["style"], ("point", "glow"))
+
+
+class AdvisorParseTest(unittest.TestCase):
+    def test_parse(self):
+        from hearth.advisor import Advisor, parse
+
+        self.assertEqual(parse('ok {"style":"glow","line":"Cy, any thoughts?","why":"gentle"}')["style"], "glow")
+        self.assertIsNone(parse('{"style":"shout","line":"hi there","why":""}'))
+        self.assertIsNone(parse("not json"))
+        self.assertIsNone(parse('{"style":"point","line":""}'))
+        self.assertFalse(Advisor(use_llm=False).request(2, "x"))

@@ -19,7 +19,8 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .handoff import Handoff
+from .advisor import Advisor, summarize
+from .handoff import Handoff, StyleLearner
 from .engine import Engine
 from .policy import GOALS, Policy, PolicyConfig
 from .prompts import PromptGen
@@ -36,9 +37,13 @@ LED_OFFSET = 0
 
 
 class Hub:
-    def __init__(self, names, board=None, use_llm=True, bearings=None, topic="", handoff=False):
+    def __init__(self, names, board=None, use_llm=True, bearings=None, topic="", handoff=False, persist=True):
         self.lock = threading.RLock()
-        self.handoff = Handoff() if handoff else None
+        self.learner = StyleLearner(os.path.join(DATA, "handoff_state.json") if persist else None) \
+            if handoff else None
+        self.offer_log_id = None
+        self.advisor = Advisor(use_llm=use_llm) if handoff else None
+        self.handoff = Handoff(self.learner, self.advisor) if handoff else None
         self.board = board
         self.eng = Engine(names)
         self.pol = Policy(self.eng, PolicyConfig(state_path=None if handoff else os.path.join(DATA, "policy_state.json")))
@@ -91,7 +96,8 @@ class Hub:
             if self.handoff:
                 self.eng = Engine([seat.name for seat in self.eng.seats])
                 self.pol.eng = self.eng
-                self.handoff = Handoff()
+                self.handoff = Handoff(self.learner, self.advisor)
+                self.advisor.reset()
                 self.prompt = None
                 self.servo_deg = 135
                 self.log.clear()
@@ -147,17 +153,7 @@ class Hub:
             t = self.now()
             self.eng.tick(t)
             if self.handoff:
-                target = self.handoff.invitation(self.eng, t)
-                if target is not None:
-                    self.servo_deg = self.bearings[target]
-                    self.prompt = {"id": len(self.log) + 1, "kind": "invitation", "target": target,
-                                   "text": f"{self.eng.seats[target].name}, want to jump in?", "until": t + 5}
-                    self.log.append(dict(self.prompt))
-                    self.record("invitation", target=target)
-                if self.eng.floor is not None or (self.prompt and t > self.prompt["until"]):
-                    self.prompt = None
-                if self.prompt is None:
-                    self.servo_deg = 135
+                self._handoff_step(t)
             else:
                 for a in self.pol.step(t):
                     self._execute(a, t)
@@ -169,6 +165,35 @@ class Hub:
             with self.lock:
                 leds = self.render_leds()
             self.board.frame(leds)
+
+    def _handoff_step(self, t):
+        h = self.handoff
+        n_before = h.seen
+        done = h.observe(self.eng, t)
+        if done:
+            for e in self.log:
+                if e.get("id") == self.offer_log_id:
+                    e["outcome"] = "success" if done["taken"] else "fail"
+            self.record("invitation_result", target=done["target"], style=done["style"], taken=done["taken"])
+        if h.seen > n_before:          # a new counted turn: ask Claude ahead of time
+            nxt = h.candidate(self.eng, t)
+            if nxt is not None and self.advisor:
+                self.advisor.request(nxt, summarize(self.eng, h, nxt, t))
+        o = h.invitation(self.eng, t)
+        if o:
+            name = self.eng.seats[o["target"]].name
+            self.prompt = {"id": len(self.log) + 1, "kind": "invitation", "target": o["target"],
+                           "style": o["style"], "why": o["why"], "src": o["src"], "t0": t,
+                           "text": o["line"] or f"{name}, want to jump in?", "until": o["until"]}
+            self.log.append({"id": self.prompt["id"], "t": round(t), "kind": f"invite · {o['style']}",
+                             "text": f"{self.prompt['text']} — {o['why']}", "src": o["src"], "outcome": None})
+            self.log = self.log[-30:]
+            self.offer_log_id = self.prompt["id"]
+            self.record("invitation", target=o["target"], style=o["style"], why=o["why"], src=o["src"])
+        if self.prompt and (self.eng.floor is not None or t > self.prompt["until"]):
+            self.prompt = None
+        p = self.prompt
+        self.servo_deg = self.bearings[p["target"]] if p and p["style"] == "point" else 135
 
     def _execute(self, a, t):
         names = [s.name for s in self.eng.seats]
@@ -213,6 +238,8 @@ class Hub:
         in energize mode). Floor holder: warm white pixel toward them.
         Active prompt: target pixel pulses; group prompts spin."""
         t = self.now()
+        if self.handoff:
+            return self._handoff_leds(t)
         g = GOAL_RGB[self.pol.goal]
         bal = self.eng.balance(t)
         speed = 1.2 + (2.0 if self.pol.goal == "energize" else 0.0)
@@ -240,6 +267,33 @@ class Hub:
                     px[(head - d) % 12] = tuple(int(c * (1 - d / 4)) for c in g)
         return px
 
+    def _handoff_leds(self, t):
+        """Warm idle breathing; a white pixel toward whoever holds the floor;
+        an invitation pulses toward its seat: point = bright and fast,
+        glow = soft, slow and wider."""
+        warm = (255, 120, 20)
+        breath = 0.12 + 0.08 * math.sin(t * 1.2)
+        px = [tuple(int(c * breath) for c in warm) for _ in range(12)]
+
+        def pix(seat):
+            return (round(self.bearings[seat] / 30) + LED_OFFSET) % 12
+
+        if self.eng.floor is not None:
+            px[pix(self.eng.floor)] = (255, 200, 120)
+        p = self.prompt
+        if p:
+            i = pix(p["target"])
+            if p.get("style") == "glow":
+                k = 0.5 + 0.5 * math.sin(t * 2.5)
+                for d, w in ((0, 0.7), (1, 0.4), (2, 0.15)):
+                    c = tuple(int(v * w * (0.3 + 0.7 * k)) for v in warm)
+                    px[(i + d) % 12] = px[(i - d) % 12] = c
+            else:
+                k = 0.5 + 0.5 * math.sin(t * 7)
+                px[i] = tuple(int(v * (0.35 + 0.65 * k)) for v in (255, 170, 60))
+                px[(i + 1) % 12] = px[(i - 1) % 12] = tuple(int(v * 0.35 * k) for v in warm)
+        return px
+
     # ---------------- dashboard state ----------------
     def state(self):
         with self.lock:
@@ -256,14 +310,17 @@ class Hub:
                 **snap, "handoff": self.handoff is not None,
                 "goal": self.pol.goal, "goals": GOALS,
                 "monologue_s": round(self.pol.monologue_s()),
-                "prompt": self.prompt and {k: self.prompt[k] for k in ("id", "kind", "target", "text")},
+                "prompt": self.prompt and {k: self.prompt.get(k) for k in ("id", "kind", "target", "text", "style", "why", "src")},
                 "servo": self.servo_deg,
                 "leds": ["#%02x%02x%02x" % c for c in self.render_leds()],
                 "log": list(reversed(self.log[-12:])),
                 "learn": self.pol.stats()[self.pol.goal],
                 "board": None if not self.board else {
                     "connected": self.board.connected, "caps": self.board.caps},
-                "llm": {"on": self.prompts.client is not None, "err": self.prompts.llm_error},
+                "llm": {"on": self.prompts.client is not None, "err": self.prompts.llm_error} if not self.advisor else
+                       {"on": self.advisor.client is not None, "err": self.advisor.err,
+                        "calls": self.advisor.calls, "ok": self.advisor.ok},
+                "styles": self.learner.summary() if self.learner else None,
             }
 
 
@@ -350,8 +407,12 @@ def main():
     threading.Thread(target=hub.run, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(hub))
     print(f"HEARTH running: http://localhost:{args.http}   (Ctrl-C to quit)")
-    print(f"LLM prompts: {'on' if hub.prompts.client else 'OFF (offline bank)'}"
-          + (f" ({hub.prompts.llm_error})" if hub.prompts.llm_error else ""))
+    if hub.advisor:
+        print(f"Claude advisor: {'on' if hub.advisor.client else 'OFF (local decisions only)'}"
+              + (f" ({hub.advisor.err})" if hub.advisor.err else ""))
+    else:
+        print(f"LLM prompts: {'on' if hub.prompts.client else 'OFF (offline bank)'}"
+              + (f" ({hub.prompts.llm_error})" if hub.prompts.llm_error else ""))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

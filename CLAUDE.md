@@ -15,14 +15,39 @@ Describe observed handoffs. Timing alone cannot tell whether a person listened,
 interrupted, agreed, or wanted a turn.
 
 The default app uses `laptop/hearth/handoff.py`. It works offline and consults
-fresh mic energy only to defer an invitation briefly. Button 0 or **New group**
+fresh mic energy only to defer an invitation briefly. Since 11/28 the
+invitation adapts:
+- **When:** it waits about 1.2× the group's own median answer gap (clamped to
+  1–3 s).
+- **Who:** it picks the most unheard seat outside the pair. Each pass backs it
+  off further: a 15 s cooldown per pass, a higher bar, and at most 3 offers.
+- **How:** "point" turns the servo and pulses brightly; "glow" keeps the servo
+  centered and pulses softly. Thompson sampling on take/pass chooses between
+  them and persists to `data/handoff_state.json`.
+
+`laptop/hearth/advisor.py` asks Claude in the background after each turn for
+that seat's style, a console line and a reason. It sends only names and stats,
+and the invitation never waits for it; offline or stale advice means local
+decisions. The console shows why each offer was made and who decided. Nothing
+is spoken, by team decision. Button 0 or **New group**
 starts another trio. The browser is the operator console. The experimental
 policy and dashboard metrics are available for comparison via `--experimental`.
 
-**Bench status:** one ESP32 pad has real traces. Other inputs and all physical
-outputs are disabled in the checked-in config. The required Nano pin map has
-compile evidence only. Enable parts after testing the actual wiring. Record the
-board, seat, test and result here when that status changes.
+**Bench status (11/25):** three ESP32 pads are wired (camera left installed):
+seat 0 = green/orange wires (GPIO 32), seat 1 = yellow/white (GPIO 33),
+seat 2 = red/blue (GPIO 14). The board enumerated as `/dev/cu.wchusbserial110`
+on this hub (it has also come back as `wchusbserial210`; check with `ls`). With the
+11/25 detector fix, `tools/padcheck.py` passed **9/9 on all three seats** with no
+crosstalk. Taps with gaps under ~200 ms merge by design, so the test cue asks for
+one tap per second.
+**Servo (11/26):** signal on GPIO 13, `HAS_SERVO 1`, clamped to 20–250°, 60°/s.
+It **must have its own 5 V supply** (a cut USB-A lead into a power bank or
+charger) with ground shared to the ESP32 GND. On the board's 5V pin the ESP32
+rebooted, and on a second USB port through the same hub the serial port dropped.
+With separate power, a sweep through 20/250/90/180/135 ran with no reset and no
+false pad events. A cut USB-C lead gives 0 V, because USB-C needs a device on
+the other end before it supplies power. LEDs, vibes and the mic are still disabled. The configured LED pin (22) and mic pins (25/26/27) are camera pins: **unplug the camera module** before wiring them. The Nano pin map has compile evidence only. Record the board, seat,
+test and result here when that status changes.
 
 **Next team session:** first run two different pairings with simulated seats,
 then try the same interaction with strangers. Check whether an invitation makes
@@ -57,7 +82,11 @@ servo/LEDs/motors <-                                <--S/F/V commands--         
    follows sustained dips down slowly (tau 1.5 s), and **ignores readings < 600**.
    Real-pad finding (11/24): releases undershoot to about 1100, and a wiggling hand
    briefly loses contact (reading about 14). A fast-follow baseline got poisoned and
-   the pad stuck ON. Regression tests 8–9 cover this.
+   the pad stuck ON. Regression tests 8–9 cover this. Three-pad finding (11/25):
+   after a release dip the pads climb back slowly (+400–500 over seconds), and
+   one settled +350 higher after a press. That read as a hand and stuck ON.
+   ON now needs a **fast rise** (+300 within 0.5 s). Idle slow climbs are
+   learned (tau 2 s). A fast drop below the ON line releases. Tests 10–12.
 2. **Floor = the most recent hand placement, while it stays down.** It never
    reverts to someone whose hand was already resting (people forget to lift).
 3. **Regrab:** the same seat lifting and re-placing within 1.5 s, with nobody else in
