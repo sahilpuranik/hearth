@@ -42,7 +42,10 @@ struct PadConfig {
   int onDelta = 400;            // ADC counts above baseline to count as a hand
   int offDelta = 250;           // must drop below this to release
   uint32_t onHoldMs = 60;       // must stay above onDelta this long -> ON
-  uint32_t offHoldMs = 150;     // must stay below offDelta this long -> OFF
+  uint32_t offHoldMs = 150;
+  uint32_t settleMs = 1500;
+  int adcMax = 4095;            // a firm hand saturates here
+  int minDelta = 150;           // ON/rise thresholds never go below this (noise ~100 p-p)     // after OFF: learn the new rest level, re-ON only near press level     // must stay below offDelta this long -> OFF
   float filterAlpha = 0.35f;    // EMA on raw samples (sampled every ~10 ms)
   float driftTauMs = 8000.0f;   // baseline creep time constant while idle
   int learnBand = 200;          // only creep when within this band of baseline
@@ -78,7 +81,27 @@ class PadDetector {
     float delta = filt_ - baseline_;
 
     if (!on_) {
-      bool fastRise = filt_ - lo >= cfg_.riseDelta;
+      // Nano 11/28: velostat stays compressed after a press and the pad rests
+      // ~1700 above its pre-touch level. Right after a release, follow that
+      // rest level up, and only accept a new ON if the reading returns to near
+      // the level the hand produced.
+      if (nowMs < settleUntil_ && filt_ < pressLevel_ - cfg_.riseDelta) {
+        bool steady = n_ > 1 && hi - lo < cfg_.riseDelta / 2;
+        if (steady && filt_ > baseline_) baseline_ = filt_;   // learn the new rest level
+        if (filt_ - lo >= cfg_.riseDelta / 2 && settleUntil_ < nowMs + 300)
+          settleUntil_ = nowMs + 300;                         // still climbing back: keep waiting
+        pending_ = false;
+        return NONE;
+      }
+      // When the rest level sits near the top (Nano, after a press), a hand can
+      // only add the remaining headroom: scale the ON thresholds to it.
+      float head = cfg_.adcMax - baseline_;
+      float onD = cfg_.onDelta, riseD = cfg_.riseDelta;
+      if (onD > 0.6f * head) onD = 0.6f * head;
+      if (riseD > 0.5f * head) riseD = 0.5f * head;
+      if (onD < cfg_.minDelta) onD = cfg_.minDelta;
+      if (riseD < cfg_.minDelta) riseD = cfg_.minDelta;
+      bool fastRise = filt_ - lo >= riseD;
       if (!pending_ && filt_ >= cfg_.glitchFloor) {  // learn only from plausible, idle readings
         float tau = delta < 0 ? cfg_.dropTauMs
                   : delta < cfg_.learnBand ? cfg_.driftTauMs
@@ -90,10 +113,10 @@ class PadDetector {
           delta = filt_ - baseline_;
         }
       }
-      if (delta > cfg_.onDelta && (pending_ || fastRise)) {
+      if (delta > onD && (pending_ || fastRise)) {
         if (!pending_) { pending_ = true; pendingSince_ = nowMs; preLevel_ = lo; }
         if (nowMs - pendingSince_ >= cfg_.onHoldMs) {
-          on_ = true; pending_ = false; onSince_ = pendingSince_;
+          on_ = true; pending_ = false; onSince_ = pendingSince_; pressPeak_ = filt_;
           if (preLevel_ > baseline_ && preLevel_ >= cfg_.glitchFloor) baseline_ = preLevel_;
           return ON;
         }
@@ -101,11 +124,14 @@ class PadDetector {
         pending_ = false;
       }
     } else {
-      bool fastFall = delta < cfg_.onDelta && hi - filt_ >= cfg_.riseDelta;
+      if (filt_ > pressPeak_) pressPeak_ = filt_;
+      bool fastFall = hi - filt_ >= cfg_.riseDelta;   // fast drop from the press level
       if (delta < cfg_.offDelta || fastFall) {
         if (!pending_) { pending_ = true; pendingSince_ = nowMs; }
         if (nowMs - pendingSince_ >= cfg_.offHoldMs) {
           on_ = false; pending_ = false;
+          settleUntil_ = nowMs + cfg_.settleMs;
+          pressLevel_ = pressPeak_;
           return OFF;
         }
       } else {
@@ -116,7 +142,7 @@ class PadDetector {
   }
 
   // Force re-learning the baseline from the current reading (laptop "C" cmd).
-  void recalibrate() { baseline_ = filt_; on_ = false; pending_ = false; n_ = 0; }
+  void recalibrate() { baseline_ = filt_; on_ = false; pending_ = false; n_ = 0; settleUntil_ = 0; }
 
   bool isOn() const { return on_; }
   int raw() const { return raw_; }
@@ -147,8 +173,9 @@ class PadDetector {
 
   PadConfig cfg_;
   float preLevel_ = 0;
+  float pressLevel_ = 0, pressPeak_ = 0;
   bool started_ = false, on_ = false, pending_ = false;
   float filt_ = 0, baseline_ = 0;
   int raw_ = 0;
-  uint32_t lastMs_ = 0, pendingSince_ = 0, onSince_ = 0;
+  uint32_t lastMs_ = 0, pendingSince_ = 0, onSince_ = 0, settleUntil_ = 0;
 };

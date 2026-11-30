@@ -40,6 +40,31 @@ on this hub (it has also come back as `wchusbserial210`; check with `ls`). With 
 11/25 detector fix, `tools/padcheck.py` passed **9/9 on all three seats** with no
 crosstalk. Taps with gaps under ~200 ms merge by design, so the test cue asks for
 one tap per second.
+**Nano 33 IoT pads (11/28):** these are on `/dev/cu.usbmodem11201`.
+- Wiring: seat 0 = green/orange on A0, seat 1 = red/blue on A1, seat 2 =
+  yellow/white on A7. Each pad runs from the 3V3 rail with a 1 kΩ resistor to
+  the GND rail. Don't use A3 (I2S SCK) or A4/A5 (onboard I2C pull-ups).
+- padcheck scores: 9/9, 8/9 and 6/9, with no crosstalk and no stuck ON. The
+  misses were brief flickers while a hand rested and merged quick taps; the
+  engine's 1.5 s regrab absorbs both.
+- Nano finding: velostat stays compressed, so after a press a pad rests up to
+  ~1700 higher (3300–3650 of 4095). The detector now releases on a fast drop
+  from the press level, learns the new rest level for 1.5 s after a release
+  (a re-touch must come back near the press level), and scales the ON
+  threshold to the headroom left. Tests 13–15 cover this.
+- Mic (11/29): INMP441 on the Nano works (SCK A3, WS A2, SD D4, L/R to GND).
+  The first mic was miswired and smoked; the second is fine. The mic went
+  silent whenever the pads were also running. The cause was per-sample double
+  math with no FPU starving the I2S DMA. `hw_mic.h` now squares samples in
+  integers, block by block. Measured: quiet room −49 dBFS average (−61 to −37),
+  talking at arm's length −45 average and steadier around −40. The margin is
+  small, so face the mic toward the seats. The Nano also prints only while the
+  laptop holds the port open (`Serial.dtr()`).
+- Servo (11/29): works on the Nano. Signal is on D9, powered from the bank's USB-A lead
+  with ground shared to the Nano. A 45/225/135 sweep moved it, with no reset and no
+  dropped heartbeat. Press the bank's button before testing: some banks turn off at
+  low current.
+
 **Servo (11/26):** signal on GPIO 13, `HAS_SERVO 1`, clamped to 20–250°, 60°/s.
 It **must have its own 5 V supply** (a cut USB-A lead into a power bank or
 charger) with ground shared to the ESP32 GND. On the board's 5V pin the ESP32

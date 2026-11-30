@@ -44,7 +44,20 @@ static void micPoll() {
   size_t n = i2s.readBytes((char*)buf, sizeof(buf)) / 4;
   for (size_t i = 0; i < n; i++) { double s = (buf[i] >> 8) / 8388608.0; micSumSq += s * s; micN++; }
 #else
-  while (I2S.available() > 0) { double s = (I2S.read() >> 8) / 8388608.0; micSumSq += s * s; micN++; }
+  // SAMD21 has no FPU: per-sample double math (~30 us x 32k samples/s) ate
+  // the whole CPU, the loop fell behind the I2S DMA and the library stalled
+  // for good (bench 11/29: mic silent with pads on, fine with pads off).
+  // Read whole blocks and square in integers; one double add per block.
+  int32_t buf[128];
+  int n;
+  while ((n = I2S.available()) > 0) {
+    if (n > (int)sizeof(buf)) n = sizeof(buf);
+    n = I2S.read(buf, n) / 4;
+    int64_t acc = 0;
+    for (int i = 0; i < n; i++) { int32_t v = buf[i] >> 16; acc += (int64_t)v * v; }
+    micSumSq += (double)acc / (32768.0 * 32768.0);
+    micN += n;
+  }
 #endif
 #endif
 }

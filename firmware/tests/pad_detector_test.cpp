@@ -152,6 +152,41 @@ int main(int argc, char** argv) {
     auto ev = run([](uint32_t t) { return (int)(1700 + (t < 20000 ? t * 0.04 : 800) + 30 * noise()); }, 30000, d);
     CHECK(ev.empty(), "slow +800 creep over 20 s: no ON");
   }
+  {  // 13. BENCH 11/28 (Nano, green/orange): rest 1900, press saturates 4095,
+     //     release dips then settles ~3650 and creeps down. Two clean presses.
+    PadDetector d;
+    auto ev = run([](uint32_t t) -> int {
+      double n = 30 * noise();
+      if (t < 2000) return (int)(1900 + n);
+      if (t < 5000) return 4095;
+      if (t < 5150) return (int)(1500 + n);
+      if (t < 6000) return (int)(1500 + (t - 5150) * 2.5 + n);      // climbs to ~3650
+      if (t < 15000) return (int)(3650 - (t - 6000) * 0.025 + n);  // creeps to ~3425
+      if (t < 17000) return 4095;
+      return (int)(3500 + n);
+    }, 25000, d);
+    CHECK(ev.size() == 4 && ev[0].e == 1 && ev[1].e == -1 && ev[2].e == 1 && ev[3].e == -1
+          && ev[1].t < 5400 && ev[2].t > 15000 && ev[3].t < 17400,
+          "Nano: release to an elevated rest level, then a second press");
+  }
+  {  // 14. Nano: taps one per second from an elevated rest level
+    PadDetector d;
+    auto ev = run([](uint32_t t) -> int {
+      if (t < 3000) return (int)(3500 + 30 * noise());
+      return (t % 1000) < 350 ? 4095 : (int)(3500 + 30 * noise());
+    }, 8000, d);
+    int ons = 0; for (auto& e : ev) ons += e.e == 1;
+    CHECK(ons == 5, "Nano: five taps from rest ~3500 -> five ONs");
+  }
+  {  // 15. Nano: rest ~3700 leaves ~400 headroom; a press must still register
+    PadDetector d;
+    auto ev = run([](uint32_t t) -> int {
+      if (t < 4000) return (int)(3700 + 30 * noise());
+      if (t < 6000) return 4095;
+      return (int)(3700 + 30 * noise());
+    }, 10000, d);
+    CHECK(ev.size() == 2 && ev[0].e == 1 && ev[1].e == -1, "Nano: press from rest 3700 (low headroom) -> ON, OFF");
+  }
   std::printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
   return failures ? 1 : 0;
 }

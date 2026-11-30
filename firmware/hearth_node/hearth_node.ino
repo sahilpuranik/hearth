@@ -86,9 +86,22 @@ void setup() {
   sendHello();
 }
 
+// Native-USB boards (Nano 33 IoT): printing while no host has the port open
+// blocks, and that starved the I2S mic DMA until reset (bench 11/29: mic went
+// silent after the port sat closed ~8 s). Only talk while someone listens.
+// UART boards (ESP32) always print.
+static inline bool hostListening() {
+#if defined(ARDUINO_ARCH_SAMD)
+  return Serial.dtr();
+#else
+  return true;
+#endif
+}
+
 void loop() {
   static uint32_t lastSample = 0, lastBeat = 0, lastMic = 0, lastRaw = 0, lastServo = 0;
   uint32_t now = millis();
+  bool out = hostListening();
   readSerial();
   micPoll();
 
@@ -96,12 +109,12 @@ void loop() {
     lastSample = now;
     for (int i = 0; i < NUM_PADS; i++) {
       int e = pads[i].update(analogRead(PAD_PINS[i]), now);
-      if (e) {
+      if (e && out) {
         Serial.print("P "); Serial.print(i); Serial.print(e > 0 ? " 1 " : " 0 "); Serial.println(now);
       }
     }
   }
-  if (rawStream && now - lastRaw >= 50) {
+  if (rawStream && out && now - lastRaw >= 50) {
     lastRaw = now;
     Serial.print("R "); Serial.print(now);
     for (int i = 0; i < NUM_PADS; i++) {
@@ -115,16 +128,19 @@ void loop() {
     bool s = digitalRead(BUTTON_PINS[i]);
     if (s != btnState[i] && now - btnChangeMs[i] > 40) {
       btnState[i] = s; btnChangeMs[i] = now;
-      if (!s) { Serial.print("B "); Serial.print(i); Serial.print(' '); Serial.println(now); }
+      if (!s && out) { Serial.print("B "); Serial.print(i); Serial.print(' '); Serial.println(now); }
     }
   }
   if (HAS_MIC && now - lastMic >= 100) {
     lastMic = now;
     int lvl = micTakeLevel();
-    if (lvl != 1) { Serial.print("M "); Serial.print(lvl); Serial.print(' '); Serial.println(now); }
+    if (lvl != 1 && out) { Serial.print("M "); Serial.print(lvl); Serial.print(' '); Serial.println(now); }
   }
   if (now - lastServo >= 20) { servoTick(now - lastServo); lastServo = now; }
   vibeTick();
   ledsTick();
-  if (now - lastBeat >= 1000) { lastBeat = now; Serial.print("H "); Serial.println(now); }
+  if (now - lastBeat >= 1000) {
+    lastBeat = now;
+    if (out) { Serial.print("H "); Serial.println(now); }
+  }
 }
