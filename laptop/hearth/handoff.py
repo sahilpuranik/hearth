@@ -64,6 +64,7 @@ class Handoff:
     OFFER_S = 5.0                      # how long an offer stays open
     MAX_OFFERS = 3                     # per seat per group
     PASS_COOLDOWN = 15.0               # s per previous pass before re-offering
+    MIN_OPEN = 3.0                     # s an offer stays up even if someone else talks
 
     def __init__(self, learner=None, advisor=None):
         self.learner = learner or StyleLearner()
@@ -96,8 +97,11 @@ class Handoff:
         seat = engine.seats[o["target"]]
         if seat.hand_on and seat.hand_since >= o["t"] - 0.2:
             taken = True
-        elif engine.floor is not None and engine.floor != o["target"]:
-            taken = False      # someone else took the floor instead
+        elif (engine.floor is not None and engine.floor != o["target"]
+              and now - o["t"] >= self.MIN_OPEN):
+            # Someone else took the floor instead. Not before MIN_OPEN: the servo
+            # needs ~1.5 s to arrive, and bench 12/1 withdrew an offer after 1 s.
+            taken = False
         elif now > o["until"] + 2.0:
             taken = False
         else:

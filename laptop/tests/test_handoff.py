@@ -97,6 +97,19 @@ class AdaptiveTest(HandoffTest):
         self.assertEqual(self.hub.prompt["style"], "glow")
         self.assertEqual(self.hub.servo_deg, 135)   # glow does not turn the servo
 
+    def test_offer_survives_a_quick_interruption(self):
+        self.pair(0, 1)
+        self.tick(8)
+        self.assertEqual(self.hub.prompt["target"], 2)
+        self.hub.pad(0, True, "sim")          # A jumps back in after 1 s
+        self.tick(9)
+        self.assertEqual(self.hub.prompt["target"], 2)   # still offered to C
+        if self.hub.prompt["style"] == "point":
+            self.assertEqual(self.hub.servo_deg, self.hub.bearings[2])   # servo stays on C
+        self.tick(11.2)                       # past MIN_OPEN with A still talking
+        self.assertIsNone(self.hub.prompt)
+        self.assertEqual(self.hub.log[-1]["outcome"], "fail")
+
     def test_take_counts_as_success(self):
         self.pair(0, 1)
         self.tick(8)

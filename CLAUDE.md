@@ -41,8 +41,9 @@ on this hub (it has also come back as `wchusbserial210`; check with `ls`). With 
 crosstalk. Taps with gaps under ~200 ms merge by design, so the test cue asks for
 one tap per second.
 **Nano 33 IoT pads (11/28):** these are on `/dev/cu.usbmodem11201`.
-- Wiring: seat 0 = green/orange on A0, seat 1 = red/blue on A1, seat 2 =
-  yellow/white on A7. Each pad runs from the 3V3 rail with a 1 kΩ resistor to
+- Wiring (re-plugged 12/1): seat 0 = green/orange on A7, seat 1 = red/blue on
+  A0, seat 2 = yellow/white on A6. A1 is free. Re-plugging moves seats, so
+  re-run the press test after any rewiring. Each pad runs from the 3V3 rail with a 1 kΩ resistor to
   the GND rail. Don't use A3 (I2S SCK) or A4/A5 (onboard I2C pull-ups).
 - padcheck scores: 9/9, 8/9 and 6/9, with no crosstalk and no stuck ON. The
   misses were brief flickers while a hand rested and merged quick taps; the
@@ -64,6 +65,25 @@ one tap per second.
   with ground shared to the Nano. A 45/225/135 sweep moved it, with no reset and no
   dropped heartbeat. Press the bank's button before testing: some banks turn off at
   low current.
+  Direction (12/1): 135 is center. Facing the servo, lower angles turn right
+  (90 = right) and higher angles turn left (180 = left). A wall charger fixed
+  the bank's auto-off. Seat bearings in `app.py` are still placeholders.
+- LED ring (12/1): works on the Nano. `HAS_LEDS 1`; DI goes to D6 directly (no
+  74AHCT125), with 5V from the wall-charger rail and a shared GND. Red, green and
+  blue fills and a one-pixel chase all rendered, with no errors or resets. Still
+  to calibrate: which pixel faces which seat (`LED_OFFSET`), once it's mounted
+  with the servo.
+- Demo layout and calibration (12/1, `app.py`): `HANDOFF_BEARINGS = [135, 225,
+  45]` puts Ana at 135 (the arrow's rest position, bottom of the dashboard),
+  Ben at 225 (right on the dashboard) and Cy at 45 (left). The ring is calibrated
+  with `LED_CENTER = 9.5` and `LED_DIR = -1`, so Ana lights LEDs 10-11, Ben 7-8 and
+  Cy 1-2 (1-based). Seats sit between two LEDs, so both light. Recalibrate after
+  re-mounting.
+- Invitation fix (12/1): an offer stays up at least 3 s (`MIN_OPEN`) even if
+  someone else takes the floor. Before this, Cy grabbing her pad 1 s after an
+  invite to Ben cancelled it mid-turn and counted as Ben passing.
+- Claude key: the `hearth-nano` launch config reads `~/.hearth_anthropic_key`
+  (outside the repo). Without it the advisor stays local-only.
 
 **Servo (11/26):** signal on GPIO 13, `HAS_SERVO 1`, clamped to 20–250°, 60°/s.
 It **must have its own 5 V supply** (a cut USB-A lead into a power bank or

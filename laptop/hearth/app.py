@@ -31,9 +31,33 @@ DATA = os.path.join(HERE, "..", "..", "data")
 GOAL_RGB = {"connect": (255, 120, 20), "energize": (255, 30, 140), "decide": (20, 170, 255)}
 
 # Where each seat sits around the table, in degrees from the servo's 0 position
-# (0..270 reachable by the SG92R). LED pixel for a bearing = bearing/30 + LED_OFFSET.
+# (0..270 reachable by the SG92R). See led_pos() for the ring mapping.
 DEFAULT_BEARINGS = [0, 90, 180, 270]
-LED_OFFSET = 0
+# Three-seat demo layout (bench 12/1). 135 is the servo's center and points at
+# seat 0 (Ana). Seat 1 (Ben) is at 225 and seat 2 (Cy) at 45, each 90 degrees
+# to the side. The dashboard draws Ben on the right and Cy on the left.
+HANDOFF_BEARINGS = [135, 225, 45]
+# Ring calibration (bench 12/1, ring mounted under the servo): the seat at
+# servo 135 (Ana) sits between LEDs 10 and 11 (1-based), i.e. position 9.5.
+# Ben (225) faces LEDs 7-8, so the pixel index falls as the servo angle rises.
+LED_CENTER = 9.5
+LED_DIR = -1
+
+
+def led_pos(bearing):
+    """Fractional ring position (0..12) facing a servo bearing."""
+    return (LED_CENTER + LED_DIR * (bearing - 135) / 30) % 12
+
+
+def paint(px, pos, color, spread=0.0, gain=1.0):
+    """Light the pixels around a fractional position: full within half a pixel
+    (so a seat between two LEDs lights both), fading over `spread` pixels."""
+    for j in range(12):
+        d = abs(j - pos) % 12
+        d = min(d, 12 - d)
+        w = 1.0 if d <= 0.5 + 1e-9 else (max(0.0, 1 - (d - 0.5) / spread) if spread else 0.0)
+        if w > 0:
+            px[j] = tuple(min(255, int(c * w * gain)) for c in color)
 
 
 class Hub:
@@ -48,7 +72,7 @@ class Hub:
         self.eng = Engine(names)
         self.pol = Policy(self.eng, PolicyConfig(state_path=None if handoff else os.path.join(DATA, "policy_state.json")))
         self.prompts = PromptGen(use_llm=use_llm and not handoff, topic=topic)
-        self.bearings = bearings or DEFAULT_BEARINGS[: len(names)]
+        self.bearings = bearings or (HANDOFF_BEARINGS if handoff else DEFAULT_BEARINGS[: len(names)])
         self.t0 = time.monotonic()
         self.prompt = None        # dict shown on dashboard
         self.servo_deg = 135.0
@@ -190,7 +214,9 @@ class Hub:
             self.log = self.log[-30:]
             self.offer_log_id = self.prompt["id"]
             self.record("invitation", target=o["target"], style=o["style"], why=o["why"], src=o["src"])
-        if self.prompt and (self.eng.floor is not None or t > self.prompt["until"]):
+        # Clear once the offer resolves (taken, passed after MIN_OPEN, or expired),
+        # not the instant anyone touches a pad: that cut off the servo mid-turn.
+        if self.prompt and (h.open is None or t > self.prompt["until"]):
             self.prompt = None
         p = self.prompt
         self.servo_deg = self.bearings[p["target"]] if p and p["style"] == "point" else 135
@@ -250,7 +276,7 @@ class Hub:
             return [g] * 12
 
         def pix(seat):
-            return (round(self.bearings[seat] / 30) + LED_OFFSET) % 12
+            return round(led_pos(self.bearings[seat])) % 12
 
         if self.eng.floor is not None:
             px[pix(self.eng.floor)] = (255, 200, 120)
@@ -275,23 +301,21 @@ class Hub:
         breath = 0.12 + 0.08 * math.sin(t * 1.2)
         px = [tuple(int(c * breath) for c in warm) for _ in range(12)]
 
-        def pix(seat):
-            return (round(self.bearings[seat] / 30) + LED_OFFSET) % 12
+        def at(seat):              # seats sit between two LEDs: both light up
+            return led_pos(self.bearings[seat])
 
         if self.eng.floor is not None:
-            px[pix(self.eng.floor)] = (255, 200, 120)
+            paint(px, at(self.eng.floor), (255, 200, 120))
         p = self.prompt
         if p:
-            i = pix(p["target"])
+            i = at(p["target"])
             if p.get("style") == "glow":
                 k = 0.5 + 0.5 * math.sin(t * 2.5)
-                for d, w in ((0, 0.7), (1, 0.4), (2, 0.15)):
-                    c = tuple(int(v * w * (0.3 + 0.7 * k)) for v in warm)
-                    px[(i + d) % 12] = px[(i - d) % 12] = c
+                paint(px, i, warm, spread=2.0, gain=0.7 * (0.3 + 0.7 * k))
             else:
                 k = 0.5 + 0.5 * math.sin(t * 7)
-                px[i] = tuple(int(v * (0.35 + 0.65 * k)) for v in (255, 170, 60))
-                px[(i + 1) % 12] = px[(i - 1) % 12] = tuple(int(v * 0.35 * k) for v in warm)
+                paint(px, i, warm, spread=1.0, gain=0.35 * k)
+                paint(px, i, (255, 170, 60), gain=0.35 + 0.65 * k)
         return px
 
     # ---------------- dashboard state ----------------
@@ -313,6 +337,7 @@ class Hub:
                 "prompt": self.prompt and {k: self.prompt.get(k) for k in ("id", "kind", "target", "text", "style", "why", "src")},
                 "servo": self.servo_deg,
                 "leds": ["#%02x%02x%02x" % c for c in self.render_leds()],
+                "led_center": LED_CENTER, "led_dir": LED_DIR,
                 "log": list(reversed(self.log[-12:])),
                 "learn": self.pol.stats()[self.pol.goal],
                 "board": None if not self.board else {

@@ -2,11 +2,20 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "hearth-nano",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "[ -f ~/.hearth_anthropic_key ] && export ANTHROPIC_API_KEY=\"$(cat ~/.hearth_anthropic_key)\"; cd laptop && exec .venv/bin/python -m hearth --port /dev/cu.usbmodem11401"
+      ],
+      "port": 8000
+    },
+    {
       "name": "hearth",
       "runtimeExecutable": "bash",
       "runtimeArgs": [
         "-c",
-        "cd laptop && exec .venv/bin/python -m hearth"
+        "[ -f ~/.hearth_anthropic_key ] && export ANTHROPIC_API_KEY=\"$(cat ~/.hearth_anthropic_key)\"; cd laptop && exec .venv/bin/python -m hearth"
       ],
       "port": 8000
     },

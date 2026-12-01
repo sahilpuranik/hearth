@@ -91,9 +91,9 @@ const GOALC = {connect: "#ff7814", energize: "#ff1e8c", decide: "#14aaff"};
 let S = null, namesBuilt = false;
 const held = new Set();
 
-function pos(bearing, r) {           // servo 135 deg = straight up on screen
+function pos(bearing, r) {           // servo 135 = straight down (toward Ana); higher angles go right (Ben)
   const a = (bearing - 135) * Math.PI / 180;
-  return [250 + r * Math.sin(a), 250 - r * Math.cos(a)];
+  return [250 + r * Math.sin(a), 250 + r * Math.cos(a)];
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 
@@ -108,7 +108,7 @@ function drawTable() {
   let h = "";
   // LED ring preview
   S.leds.forEach((c, i) => {
-    const [x, y] = pos(i * 30, 62);
+    const [x, y] = pos(135 + (S.led_dir || 1) * 30 * (i - (S.led_center ?? 4.5)), 62);   // calibrated ring
     h += `<circle cx="${x}" cy="${y}" r="7" fill="${c}" stroke="#000" stroke-opacity=".4"/>`;
   });
   // response edges
