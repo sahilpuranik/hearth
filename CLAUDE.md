@@ -41,8 +41,8 @@ on this hub (it has also come back as `wchusbserial210`; check with `ls`). With 
 crosstalk. Taps with gaps under ~200 ms merge by design, so the test cue asks for
 one tap per second.
 **Nano 33 IoT pads (11/28):** these are on `/dev/cu.usbmodem11201`.
-- Wiring (re-plugged 12/1): seat 0 = green/orange on A7, seat 1 = red/blue on
-  A0, seat 2 = yellow/white on A6. A1 is free. Re-plugging moves seats, so
+- Wiring (12/1 table): seat 0 Ana = yellow/white on A6, seat 1 Ben =
+  green/orange on A7, seat 2 Cy = red/blue on A0. Verified by pressing each pad. A1 is free. Re-plugging moves seats, so
   re-run the press test after any rewiring. Each pad runs from the 3V3 rail with a 1 kΩ resistor to
   the GND rail. Don't use A3 (I2S SCK) or A4/A5 (onboard I2C pull-ups).
 - padcheck scores: 9/9, 8/9 and 6/9, with no crosstalk and no stuck ON. The

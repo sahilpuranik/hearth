@@ -56,7 +56,7 @@ static const int BUTTON_PINS[2] = {2, 0};            // to GND, internal pull-up
 // so pads cannot use A2/A3.
 #define BOARD_NAME "nano33iot"
 #define ADC_BITS 12
-static const int PAD_PINS[4]    = {A7, A0, A6, A1};   // bench 12/1: green/orange A7, red/blue A0, yellow/white A6. Not A2/A3 (mic I2S) or A4/A5 (onboard I2C pull-ups)
+static const int PAD_PINS[4]    = {A6, A7, A0, A1};   // 12/1 table: Ana = yellow/white A6, Ben = green/orange A7, Cy = red/blue A0. Not A2/A3 (mic I2S) or A4/A5 (onboard I2C pull-ups)
 static const int VIBE_PINS[4]   = {2, 3, 5, 10};      // PWM-capable
 static const int BUTTON_PINS[2] = {7, 8};
 #define SERVO_PIN 9
