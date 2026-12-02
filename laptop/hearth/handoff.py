@@ -108,7 +108,8 @@ class Handoff:
             return None
         self.open = None
         self.offers[o["target"]][-1] = taken
-        self.learner.update(o["style"], taken)
+        if not o.get("request"):       # asked-for invites say nothing about style
+            self.learner.update(o["style"], taken)
         return {**o, "taken": taken}
 
     def passes(self, idx):
@@ -174,6 +175,26 @@ class Handoff:
         self.last_offer_t[target] = now
         self.open = {"target": target, "style": style, "why": "; ".join(why), "line": line,
                      "src": src, "t": now, "until": now + self.OFFER_S}
+        return dict(self.open)
+
+    def request_invitation(self, engine, now, target, asked_at):
+        """Invite someone who squeezed to join, at the first opening. They asked,
+        so the default is to point straight at them; fresh Claude advice wins."""
+        if self.open:
+            return None
+        why = [f"squeezed to join {now - asked_at:.0f}s ago", "served at the first opening"]
+        advice = self.advisor.get(target, now) if self.advisor else None
+        if advice:
+            style, line, src = advice["style"], advice["line"], "claude"
+            if advice.get("why"):
+                why.append(advice["why"])
+        else:
+            style, line, src = "point", None, "local"
+        self.offered_for = engine.last_counted   # don't also offer the pair invite
+        self.offers.setdefault(target, []).append(None)
+        self.last_offer_t[target] = now
+        self.open = {"target": target, "style": style, "why": "; ".join(why), "line": line,
+                     "src": src, "t": now, "until": now + self.OFFER_S, "request": True}
         return dict(self.open)
 
     def _rate(self, style):

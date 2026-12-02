@@ -29,7 +29,9 @@ SYSTEM = (
     "them: gentle, low pressure). Pick the style that fits this person and "
     "group, write a warm console line of at most 12 words addressed to them by "
     "name (never mention sensors, data, or that they were quiet), and give a "
-    "reason of at most 10 words. Reply with only JSON: "
+    "reason of at most 10 words. If a conversation topic is given, make the line a "
+    "short, easy question about it. If the person asked to join, welcome them in: "
+    "they chose to speak. Reply with only JSON: "
     "{\"style\": \"point\"|\"glow\", \"line\": \"...\", \"why\": \"...\"}"
 )
 
@@ -138,8 +140,9 @@ class Advisor:
                 self.busy = False
 
 
-def summarize(engine, handoff, target, now):
-    """The only thing sent to Claude: names and turn statistics."""
+def summarize(engine, handoff, target, now, topic="", asked=False):
+    """The only thing sent to Claude: names, turn statistics, and the optional
+    topic the operator typed. Never audio or transcripts."""
     share = engine.talk_share(now)
     lines = []
     for s in engine.active_seats():
@@ -154,7 +157,9 @@ def summarize(engine, handoff, target, now):
         "People at the table:\n" + "\n".join(lines) + "\n"
         f"Typical pause before someone answers: {gap}.\n"
         f"Across earlier groups: {styles}.\n"
-        f"The next invitation, if any, goes to {engine.seats[target].name}."
+        + (f"Conversation topic: {topic}.\n" if topic else "")
+        + f"The next invitation, if any, goes to {engine.seats[target].name}"
+        + (", who squeezed their pad to ask to join." if asked else ".")
     )
 
 

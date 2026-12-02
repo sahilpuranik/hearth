@@ -43,6 +43,12 @@ HANDOFF_BEARINGS = [135, 225, 45]
 LED_CENTER = 9.5
 LED_DIR = -1
 
+# Squeeze to join: a press shorter than SQUEEZE_S by someone who isn't talking,
+# while someone else holds the floor, means "I want in" rather than a turn.
+# The request goes stale after REQUEST_TTL seconds.
+SQUEEZE_S = 1.0
+REQUEST_TTL = 30.0
+
 
 def led_pos(bearing):
     """Fractional ring position (0..12) facing a servo bearing."""
@@ -75,6 +81,9 @@ class Hub:
         self.bearings = bearings or (HANDOFF_BEARINGS if handoff else DEFAULT_BEARINGS[: len(names)])
         self.t0 = time.monotonic()
         self.prompt = None        # dict shown on dashboard
+        self.topic = topic        # optional conversation theme, sent to Claude
+        self.pending: dict[int, float] = {}    # presses held back: squeeze or turn?
+        self.requests: dict[int, float] = {}   # seat -> when they squeezed to join
         self.servo_deg = 135.0
         self.flash_until = 0.0
         self.log: list[dict] = []
@@ -96,10 +105,47 @@ class Hub:
     # ---------------- inputs ----------------
     def pad(self, seat, on, source):
         with self.lock:
+            t = self.now()
             if source == "hw":
                 self.hw_seats.add(seat)
-            self.eng.pad(seat, on, self.now())
             self.record("pad", seat=seat, on=on, src=source)
+            if self.handoff and self._squeeze(seat, on, t):
+                return
+            self.eng.pad(seat, on, t)
+
+    def _squeeze(self, seat, on, t):
+        """Hold back a press made while someone else talks. If it ends within
+        SQUEEZE_S it was a squeeze: a request to join, never a turn. Returns True
+        when the event was consumed here instead of going to the engine."""
+        floor = self.eng.floor
+        if on and seat not in self.pending and floor is not None and floor != seat:
+            self.pending[seat] = t
+            return True
+        if not on and seat in self.pending:
+            if t - self.pending.pop(seat) <= SQUEEZE_S:
+                self._request(seat, t)
+            return True
+        return False
+
+    def _request(self, seat, t):
+        if seat in self.requests or self.eng.seats[seat].hand_on:
+            return
+        self.requests[seat] = t
+        name = self.eng.seats[seat].name
+        self.log.append({"id": len(self.log) + 1, "t": round(t), "kind": "squeeze",
+                         "text": f"{name} wants in (waiting for an opening)", "src": "pad", "outcome": None})
+        self.log = self.log[-30:]
+        self.record("request", seat=seat)
+        if self.advisor:            # let Claude prepare a welcoming line for them
+            self.advisor.request(seat, summarize(self.eng, self.handoff, seat, t, self.topic, asked=True))
+
+    def set_topic(self, topic):
+        with self.lock:
+            self.topic = str(topic or "").strip()[:120]
+            self.prompts.topic = self.topic
+            if self.advisor:
+                self.advisor.reset()   # advice written before the topic changed is stale
+            self.record("topic", topic=self.topic)
 
     def button(self, bid):
         with self.lock:
@@ -123,6 +169,8 @@ class Hub:
                 self.handoff = Handoff(self.learner, self.advisor)
                 self.advisor.reset()
                 self.prompt = None
+                self.pending.clear()
+                self.requests.clear()
                 self.servo_deg = 135
                 self.log.clear()
                 self.record("new_group")
@@ -175,6 +223,13 @@ class Hub:
                         self.eng.mic(ev[1], self.now())
         with self.lock:
             t = self.now()
+            if self.handoff:
+                # A held-back press becomes a real turn once it outlasts a squeeze,
+                # or once the speaker lets go (then they're simply taking the floor).
+                for seat, t0 in list(self.pending.items()):
+                    if t - t0 > SQUEEZE_S or self.eng.floor is None:
+                        del self.pending[seat]
+                        self.eng.pad(seat, True, t)
             self.eng.tick(t)
             if self.handoff:
                 self._handoff_step(t)
@@ -200,16 +255,27 @@ class Hub:
                     e["outcome"] = "success" if done["taken"] else "fail"
             self.record("invitation_result", target=done["target"], style=done["style"], taken=done["taken"])
         if h.seen > n_before:          # a new counted turn: ask Claude ahead of time
-            nxt = h.candidate(self.eng, t)
+            nxt = min(self.requests, key=self.requests.get) if self.requests else h.candidate(self.eng, t)
             if nxt is not None and self.advisor:
-                self.advisor.request(nxt, summarize(self.eng, h, nxt, t))
-        o = h.invitation(self.eng, t)
+                self.advisor.request(nxt, summarize(self.eng, h, nxt, t, self.topic, asked=nxt in self.requests))
+        for seat, ts in list(self.requests.items()):   # fulfilled or stale requests
+            if self.eng.seats[seat].hand_on or self.eng.floor == seat or t - ts > REQUEST_TTL:
+                del self.requests[seat]
+                if t - ts > REQUEST_TTL:
+                    self.record("request_expired", seat=seat)
+        o = None
+        if self.requests and h.open is None and self.eng.cur is None and self.eng.floor is None:
+            seat = min(self.requests, key=self.requests.get)     # earliest squeeze first
+            o = h.request_invitation(self.eng, t, seat, self.requests.pop(seat))
+        if o is None:
+            o = h.invitation(self.eng, t)
         if o:
             name = self.eng.seats[o["target"]].name
+            fallback = f"{name}, you wanted in, go ahead." if o.get("request") else f"{name}, want to jump in?"
             self.prompt = {"id": len(self.log) + 1, "kind": "invitation", "target": o["target"],
                            "style": o["style"], "why": o["why"], "src": o["src"], "t0": t,
-                           "text": o["line"] or f"{name}, want to jump in?", "until": o["until"]}
-            self.log.append({"id": self.prompt["id"], "t": round(t), "kind": f"invite · {o['style']}",
+                           "text": o["line"] or fallback, "until": o["until"]}
+            self.log.append({"id": self.prompt["id"], "t": round(t), "kind": f"{'asked · ' if o.get('request') else ''}invite · {o['style']}",
                              "text": f"{self.prompt['text']} — {o['why']}", "src": o["src"], "outcome": None})
             self.log = self.log[-30:]
             self.offer_log_id = self.prompt["id"]
@@ -304,9 +370,13 @@ class Hub:
         def at(seat):              # seats sit between two LEDs: both light up
             return led_pos(self.bearings[seat])
 
+        p = self.prompt
+        for seat in self.requests:     # squeezed to join: a calm blue "seen you"
+            if not (p and p["target"] == seat):
+                k = 0.5 + 0.5 * math.sin(t * 1.5)
+                paint(px, at(seat), (40, 140, 255), gain=0.3 + 0.25 * k)
         if self.eng.floor is not None:
             paint(px, at(self.eng.floor), (255, 200, 120))
-        p = self.prompt
         if p:
             i = at(p["target"])
             if p.get("style") == "glow":
@@ -346,6 +416,9 @@ class Hub:
                        {"on": self.advisor.client is not None, "err": self.advisor.err,
                         "calls": self.advisor.calls, "ok": self.advisor.ok},
                 "styles": self.learner.summary() if self.learner else None,
+                "topic": self.topic,
+                "requests": [{"seat": k, "name": self.eng.seats[k].name, "age": round(t - v)}
+                             for k, v in sorted(self.requests.items(), key=lambda kv: kv[1])],
             }
 
 
@@ -391,6 +464,8 @@ def make_handler(hub: Hub):
                 hub.pad(int(body["seat"]), bool(body["on"]), "sim")
             elif p == "/api/goal":
                 hub.set_goal(body["goal"])
+            elif p == "/api/topic":
+                hub.set_topic(body.get("topic", ""))
             elif p == "/api/names":
                 hub.set_names(body["names"])
             elif p == "/api/active":

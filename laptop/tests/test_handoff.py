@@ -157,3 +157,65 @@ class AdvisorParseTest(unittest.TestCase):
         self.assertIsNone(parse("not json"))
         self.assertIsNone(parse('{"style":"point","line":""}'))
         self.assertFalse(Advisor(use_llm=False).request(2, "x"))
+
+
+class SqueezeTest(HandoffTest):
+    """Squeeze to join: a short press while someone else talks is a request."""
+
+    def test_squeeze_is_a_request_then_served_first(self):
+        self.tick(1)
+        self.hub.pad(0, True, "sim")            # A is talking
+        self.tick(2)
+        self.hub.pad(2, True, "sim")            # C squeezes briefly...
+        self.tick(2.3)
+        self.hub.pad(2, False, "sim")
+        self.tick(2.5)
+        self.assertIn(2, self.hub.requests)
+        self.assertEqual(self.hub.eng.floor, 0)          # A keeps the floor
+        self.assertEqual(self.hub.eng.seats[2].turns, 0)  # the squeeze was no turn
+        self.assertEqual(self.hub.state()["requests"][0]["seat"], 2)
+        self.hub.pad(0, False, "sim")           # A finishes
+        self.tick(4.2)
+        self.tick(6)                            # after the regrab window: an opening
+        p = self.hub.prompt
+        self.assertEqual(p["target"], 2)
+        self.assertEqual(p["style"], "point")
+        self.assertIn("squeezed", p["why"])
+        self.assertEqual(self.hub.servo_deg, self.hub.bearings[2])
+        self.assertNotIn(2, self.hub.requests)
+        before = self.hub.learner.summary()
+        self.hub.pad(2, True, "sim")            # C takes it
+        self.tick(6.3)
+        self.assertEqual(self.hub.log[-1]["outcome"], "success")
+        self.assertEqual(self.hub.learner.summary(), before)   # asked-for: no style lesson
+
+    def test_long_press_is_still_a_turn(self):
+        self.tick(1)
+        self.hub.pad(0, True, "sim")
+        self.tick(2)
+        self.hub.pad(2, True, "sim")            # C presses and keeps holding
+        self.tick(2.5)
+        self.assertEqual(self.hub.eng.floor, 0)
+        self.tick(3.2)
+        self.assertEqual(self.hub.eng.floor, 2)          # past SQUEEZE_S: C has the floor
+        self.assertNotIn(2, self.hub.requests)
+
+    def test_request_goes_stale(self):
+        self.tick(1)
+        self.hub.pad(0, True, "sim")
+        self.tick(2)
+        self.hub.pad(2, True, "sim")
+        self.tick(2.2)
+        self.hub.pad(2, False, "sim")
+        self.tick(20)
+        self.assertIn(2, self.hub.requests)
+        self.tick(33)                            # A still talking 31 s later
+        self.assertNotIn(2, self.hub.requests)
+
+    def test_topic_reaches_claude_summary(self):
+        from hearth.advisor import summarize
+        self.hub.set_topic("best trip you've taken")
+        self.assertEqual(self.hub.state()["topic"], "best trip you've taken")
+        text = summarize(self.hub.eng, self.hub.handoff, 2, 0, self.hub.topic, asked=True)
+        self.assertIn("Conversation topic: best trip you've taken.", text)
+        self.assertIn("squeezed their pad to ask to join", text)

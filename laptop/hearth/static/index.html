@@ -76,6 +76,10 @@
       <h2>What's working (this goal)</h2><div id="learn"></div>
       <h2 style="margin-top:14px">Seats</h2>
       <div class="names" id="names"></div>
+      <div class="row" style="margin-top:10px" id="topicRow">
+        <input id="topic" placeholder="Conversation topic (optional), e.g. best trip you've taken" style="flex:1">
+        <button class="small" id="setTopic">Set topic</button>
+      </div>
       <div class="row" style="margin-top:10px">
         <button class="small" id="cal">Recalibrate pads</button>
         <button class="small" id="btn0">Goal button</button>
@@ -135,6 +139,7 @@ function drawTable() {
               stroke-dasharray="${u * circ * 1.15} 999" transform="rotate(-90 ${x} ${y})"/>
       <text x="${x}" y="${y - 4}" text-anchor="middle" fill="${floor ? "#1a0f05" : "#f3e9df"}" font-size="15" font-weight="600">${esc(s.name)}${s.hw ? " Ⓗ" : ""}</text>
       <text x="${x}" y="${y + 14}" text-anchor="middle" fill="${floor ? "#1a0f05" : "#a8988a"}" font-size="11">${Math.round(s.share * 100)}% · ${s.turns}t</text>
+      ${(S.requests || []).some(r => r.seat === s.idx) ? `<text x="${x}" y="${y + 62}" text-anchor="middle" fill="#5fa8ff" font-size="12" font-weight="600">✋ wants in</text>` : ""}
     </g>`;
   });
   $("table").innerHTML = `<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
@@ -172,12 +177,14 @@ function render() {
       <button onclick="post('/api/feedback',{good:false})">👎 not helpful</button></span>`;
   } else {
     el.className = "card idle";
-    el.querySelector(".text").textContent = S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…";
+    const asks = (S.requests || []).map(r => r.name).join(", ");
+    el.querySelector(".text").textContent = (S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…")
+      + (asks ? ` · ${asks} wants in` : "");
     el.querySelector(".meta").textContent = `goal: ${S.goal} · wrap-up buzz after ${S.monologue_s}s`;
   }
   if (S.handoff) el.querySelector(".meta").textContent = p
     ? `${p.style === "glow" ? "soft glow" : "point + pulse"} · ${p.src === "claude" ? "Claude" : "local"} · ${p.why}`
-    : "Three-seat handoff";
+    : "Three-seat handoff" + (S.topic ? ` · topic: ${S.topic}` : "") + " · squeeze a pad briefly to ask to join";
   $("log").innerHTML = S.log.map(e => `<div><span class="k">${e.kind}</span><span>${esc(e.text)}${e.src ? ` <i style="color:var(--dim)">(${e.src})</i>` : ""}</span>
     <span class="o">${e.outcome === "success" ? "✅" : e.outcome === "fail" ? "❌" : e.kind === "wrap_up" ? "📳" : "…"}</span></div>`).join("")
     || (S.handoff ? "Waiting for a handoff." : "Waiting for a nudge.");
@@ -188,8 +195,12 @@ function render() {
     : Object.entries(S.learn).map(([k, v]) =>
     `<div style="font-size:13px">${k} <span style="color:var(--dim)">· ${Math.round(v.p * 100)}% (${Math.round(v.a + v.b - 2)} tries)</span></div>
      <div class="bar"><i style="width:${v.p * 100}%"></i></div>`).join("");
+  $("topicRow").hidden = !S.handoff;
   if (!namesBuilt) {
     namesBuilt = true;
+    $("topic").value = S.topic || "";
+    $("setTopic").onclick = () => post("/api/topic", {topic: $("topic").value});
+    $("topic").onkeydown = e => { if (e.key === "Enter") post("/api/topic", {topic: $("topic").value}); };
     $("names").innerHTML = S.seats.map(s => `<input value="${esc(s.name)}" data-i="${s.idx}" title="seat ${s.idx + 1}">`).join("");
     $("names").onchange = () => post("/api/names", {names: [...$("names").querySelectorAll("input")].map(i => i.value)});
   }

@@ -82,6 +82,16 @@ one tap per second.
 - Invitation fix (12/1): an offer stays up at least 3 s (`MIN_OPEN`) even if
   someone else takes the floor. Before this, Cy grabbing her pad 1 s after an
   invite to Ben cancelled it mid-turn and counted as Ben passing.
+- Squeeze to join (12/1, `app.py`): a press under 1 s (`SQUEEZE_S`) by someone
+  who isn't talking, while someone else holds the floor, is a request, not a
+  turn. The speaker keeps the floor, and the requester's ring zone glows calm
+  blue. At the first opening (speaker released and the regrab window passed),
+  the earliest request is invited first, pointing by default or in Claude's
+  style. Requests expire after 30 s. Asked-for invites don't train the style
+  learner. Hardware run: Ana held, Cy squeezed, Ana let go, and Claude invited
+  Cy with "Cy, welcome in! What's the best trip you've ever taken?"
+- Topic (12/1): the dashboard topic box (`/api/topic`) is sent to Claude, which
+  turns invitation lines into an easy question about it.
 - Claude key: the `hearth-nano` launch config reads `~/.hearth_anthropic_key`
   (outside the repo). Without it the advisor stays local-only.
 
