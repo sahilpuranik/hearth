@@ -24,15 +24,27 @@ MIN_GAP_S = 6.0      # at most one request in flight / per this many seconds
 SYSTEM = (
     "You advise a tabletop centerpiece that helps three strangers take turns "
     "talking. After two people exchange turns it may invite the third person "
-    "with a silent physical gesture. Styles: \"point\" (it turns toward them and "
-    "pulses brightly: direct) or \"glow\" (it stays put and glows softly toward "
-    "them: gentle, low pressure). Pick the style that fits this person and "
+    "with a silent physical gesture: its pointer turns to them and its light ring "
+    "reaches toward them. Styles: \"point\" (bright, fast pulse: direct) or "
+    "\"glow\" (soft, slow glow: gentle, low pressure). Pick the style that fits this person and "
     "group, write a warm console line of at most 12 words addressed to them by "
     "name (never mention sensors, data, or that they were quiet), and give a "
-    "reason of at most 10 words. If a conversation topic is given, make the line a "
-    "short, easy question about it. If the person asked to join, welcome them in: "
-    "they chose to speak. Reply with only JSON: "
+    "reason of at most 10 words. If the person squeezed their pad to ask to join, "
+    "they already have something to say: do not ask a question, just hand them the "
+    "floor warmly in a few words. If they have not spoken yet and a conversation "
+    "topic is given, make the line a short, easy question about it. If they have "
+    "spoken before, ask a short 'what about you' question on the topic from a "
+    "fresh angle. "
+    "Reply with only JSON: "
     "{\"style\": \"point\"|\"glow\", \"line\": \"...\", \"why\": \"...\"}"
+)
+
+
+TOPIC_SYSTEM = (
+    "You pick a conversation topic for three people who just met, sitting around a "
+    "small table. Give one warm, easy, specific question anyone can answer from their "
+    "own life, at most 12 words. No politics, religion, money, or anything heavy. "
+    "Reply with only the question."
 )
 
 
@@ -73,6 +85,32 @@ class Advisor:
             except Exception as ex:   # SDK missing or no credentials
                 self.err = f"{type(ex).__name__}: {ex}"
 
+    def topic(self, avoid=()):
+        """A fresh conversation topic from Claude, or None (offline, slow, refused).
+        Blocking: called once when a group presses Start, never in the loop."""
+        if not self.client:
+            return None
+        try:
+            ask = "Give one topic."
+            if avoid:
+                ask += " Make it different from: " + "; ".join(avoid)
+            r = self.client.beta.messages.create(
+                model=MODEL,
+                max_tokens=400,
+                system=TOPIC_SYSTEM,
+                output_config={"effort": "low"},
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                messages=[{"role": "user", "content": ask}],
+            )
+            if r.stop_reason == "refusal":
+                return None
+            text = "".join(b.text for b in r.content if b.type == "text").strip().strip('"')
+            return text if 5 <= len(text) <= 120 else None
+        except Exception as ex:
+            self.err = f"topic: {type(ex).__name__}"
+            return None
+
     def reset(self):
         with self.lock:
             self.advice = None
@@ -86,12 +124,13 @@ class Advisor:
             return a
         return None
 
-    def request(self, target, summary):
-        """Fire-and-forget. Skipped if offline, busy, or asked too recently."""
+    def request(self, target, summary, urgent=False):
+        """Fire-and-forget. Skipped if offline, busy, or asked too recently.
+        `urgent` (someone squeezed to join) skips the minimum gap, not `busy`."""
         if not self.client or target is None:
             return False
         with self.lock:
-            if self.busy or self.clock() - self.last_req < MIN_GAP_S:
+            if self.busy or (not urgent and self.clock() - self.last_req < MIN_GAP_S):
                 return False
             self.busy, self.last_req = True, self.clock()
         threading.Thread(target=self._run, args=(target, summary), daemon=True).start()

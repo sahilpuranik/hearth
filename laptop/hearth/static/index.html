@@ -45,42 +45,57 @@
   .names input { width: 90px; background: #18140f; border: 1px solid var(--line); color: var(--ink); border-radius: 6px; padding: 5px 7px; font: inherit; }
   .hint { color: var(--dim); font-size: 12px; margin-top: 8px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .simple .detail { display: none !important; }
+  #hero { text-align: center; padding: 26px 18px; }
+  #topicBig { font-size: 28px; line-height: 1.25; font-weight: 600; margin-bottom: 18px; }
+  #topicBig.empty { color: var(--dim); font-weight: 400; font-size: 20px; }
+  .big { font: inherit; font-size: 20px; font-weight: 600; padding: 12px 34px; border: 0; border-radius: 12px;
+         background: var(--goal); color: #1a0f05; cursor: pointer; }
+  .big:disabled { opacity: .6; cursor: wait; }
+  .simple #prompt .meta { display: none; }
   .small { background: none; border: 1px solid var(--line); color: var(--dim); border-radius: 6px; padding: 5px 9px; cursor: pointer; font: inherit; font-size: 12px; }
 </style>
 </head>
-<body>
+<body class="simple">
 <header>
   <h1>HEARTH</h1>
-  <span id="board" class="pill">board: …</span>
-  <span id="llm" class="pill">prompts: …</span>
-  <button class="small" id="newGroup" hidden>New group</button>
-  <span id="clock" class="pill">0:00</span>
-  <div class="goals" id="goals"></div>
+  <span id="board" class="pill detail">board: …</span>
+  <span id="llm" class="pill detail">prompts: …</span>
+  <button class="small detail" id="newGroup" hidden>New group</button>
+  <span id="clock" class="pill detail">0:00</span>
+  <div class="goals detail" id="goals"></div>
+  <button class="small" id="details" style="margin-left:auto">details</button>
 </header>
 <main>
   <section class="card">
     <svg id="table" viewBox="0 0 500 500"></svg>
-    <div class="stats">
+    <div class="stats detail">
       <div class="stat"><b id="sBal">–</b><span>balance</span></div>
       <div class="stat"><b id="sCon">–</b><span>connected</span></div>
       <div class="stat"><b id="sPace">–</b><span>turns / min</span></div>
       <div class="stat"><b id="sMic">–</b><span>mic dB (floor)</span></div>
     </div>
-    <p id="instructions" class="hint">Simulate a pad: press and hold a seat, or hold keys <b>1–4</b>. Arrows = "B responded to A"; thicker = more often.
+    <p id="instructions" class="hint detail">Simulate a pad: press and hold a seat, or hold keys <b>1–4</b>. Arrows = "B responded to A"; thicker = more often.
       The ring around a seat fills as that person goes unheard. Ⓗ = real hardware pad.</p>
   </section>
   <section class="right">
+    <div id="hero" class="card">
+      <div id="topicBig" class="empty">Press Start to get a topic.</div>
+      <button class="big" id="startBtn">Start</button>
+      <div class="hint" style="margin-top:14px">Hold your pad while you talk. Want in? Give it a quick squeeze.</div>
+    </div>
     <div id="prompt" class="card idle"><div class="text">Listening…</div><div class="meta"></div></div>
-    <div class="card"><h2>Interventions</h2><div id="log"></div></div>
-    <div class="card">
+    <div class="card detail"><h2>Interventions</h2><div id="log"></div></div>
+    <div class="card detail">
       <h2>What's working (this goal)</h2><div id="learn"></div>
       <h2 style="margin-top:14px">Seats</h2>
       <div class="names" id="names"></div>
       <div class="row" style="margin-top:10px" id="topicRow">
         <input id="topic" placeholder="Conversation topic (optional), e.g. best trip you've taken" style="flex:1">
-        <button class="small" id="setTopic">Set topic</button>
+        <button class="small" id="setTopic">▶ Start</button>
       </div>
       <div class="row" style="margin-top:10px">
+        <button class="small" id="cdBtn">Claude conductor: …</button>
         <button class="small" id="cal">Recalibrate pads</button>
         <button class="small" id="btn0">Goal button</button>
         <button class="small" id="btn1">"Not helpful" button</button>
@@ -151,12 +166,19 @@ function render() {
   $("goals").innerHTML = S.goals.map(g => `<button class="${g === S.goal ? "on" : ""}" data-goal="${g}">${g}</button>`).join("");
   const b = S.board;
   $("board").textContent = !b ? "board: simulation only" : b.connected ? `board: ${b.caps.board || "?"} · ${b.caps.pads ?? "?"} pad(s)` : "board: disconnected";
-  $("board").className = "pill " + (!b ? "" : b.connected ? "ok" : "warn");
+  $("board").className = "pill detail " + (!b ? "" : b.connected ? "ok" : "warn");
   $("llm").textContent = S.handoff
     ? (S.llm.on ? `Claude advisor: on (${S.llm.ok}/${S.llm.calls} ok)` : "Claude advisor: off · local only")
     : (S.llm.on ? "prompts: Claude + offline" : "prompts: offline bank");
-  $("llm").className = "pill " + (S.llm.on ? "ok" : "warn");
+  $("llm").className = "pill detail " + (S.llm.on ? "ok" : "warn");
   $("llm").title = S.llm.err || "";
+  const C = S.conductor;
+  if (C) {
+    $("cdBtn").textContent = C.on ? (C.active ? `Claude conductor: ON (${C.ok}/${C.calls} ok)` : "Claude conductor: ON, falling back to rules")
+                                  : "Claude conductor: OFF (rules)";
+    $("cdBtn").title = (C.err ? "last error: " + C.err + ". " : "") + (C.last ? `last decision: ${C.last.now} / ${C.last.action}: ${C.last.why}` : "");
+    $("cdBtn").onclick = () => post("/api/conductor", {on: !C.on});
+  }
   $("clock").textContent = `${Math.floor(S.t / 60)}:${String(Math.floor(S.t % 60)).padStart(2, "0")}`;
   $("sBal").textContent = Math.round(S.balance * 100) + "%";
   $("sCon").textContent = Math.round(S.connected * 100) + "%";
@@ -178,13 +200,15 @@ function render() {
   } else {
     el.className = "card idle";
     const asks = (S.requests || []).map(r => r.name).join(", ");
-    el.querySelector(".text").textContent = (S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…")
-      + (asks ? ` · ${asks} wants in` : "");
+    if (S.nudge) el.className = "card";
+    el.querySelector(".text").textContent = S.nudge
+      ? `${S.nudge.name}, time to pass it on?` + (S.nudge.next_name ? ` → ${S.nudge.next_name} next` : "")
+      : (S.floor != null ? `${S.seats[S.floor].name} has the floor` : "Listening…") + (asks ? ` · ${asks} wants in` : "");
     el.querySelector(".meta").textContent = `goal: ${S.goal} · wrap-up buzz after ${S.monologue_s}s`;
   }
   if (S.handoff) el.querySelector(".meta").textContent = p
     ? `${p.style === "glow" ? "soft glow" : "point + pulse"} · ${p.src === "claude" ? "Claude" : "local"} · ${p.why}`
-    : "Three-seat handoff" + (S.topic ? ` · topic: ${S.topic}` : "") + " · squeeze a pad briefly to ask to join";
+    : (S.nudge ? `nudge: ${S.nudge.why} · ` : "") + "Three-seat handoff" + (S.topic ? ` · topic: ${S.topic}` : "") + " · squeeze a pad briefly to ask to join";
   $("log").innerHTML = S.log.map(e => `<div><span class="k">${e.kind}</span><span>${esc(e.text)}${e.src ? ` <i style="color:var(--dim)">(${e.src})</i>` : ""}</span>
     <span class="o">${e.outcome === "success" ? "✅" : e.outcome === "fail" ? "❌" : e.kind === "wrap_up" ? "📳" : "…"}</span></div>`).join("")
     || (S.handoff ? "Waiting for a handoff." : "Waiting for a nudge.");
@@ -196,11 +220,18 @@ function render() {
     `<div style="font-size:13px">${k} <span style="color:var(--dim)">· ${Math.round(v.p * 100)}% (${Math.round(v.a + v.b - 2)} tries)</span></div>
      <div class="bar"><i style="width:${v.p * 100}%"></i></div>`).join("");
   $("topicRow").hidden = !S.handoff;
+  $("hero").hidden = !S.handoff;
+  if (!starting) {
+    $("topicBig").className = S.topic ? "" : "empty";
+    $("topicBig").textContent = S.topic || "Press Start to get a topic.";
+    $("startBtn").textContent = S.topic ? "New topic" : "Start";
+  }
   if (!namesBuilt) {
     namesBuilt = true;
     $("topic").value = S.topic || "";
-    $("setTopic").onclick = () => post("/api/topic", {topic: $("topic").value});
-    $("topic").onkeydown = e => { if (e.key === "Enter") post("/api/topic", {topic: $("topic").value}); };
+    const start = async () => { await post("/api/topic", {topic: $("topic").value}); await post("/api/new-group"); };
+    $("setTopic").onclick = start;   // Start = set the topic + begin a fresh group
+    $("topic").onkeydown = e => { if (e.key === "Enter") start(); };
     $("names").innerHTML = S.seats.map(s => `<input value="${esc(s.name)}" data-i="${s.idx}" title="seat ${s.idx + 1}">`).join("");
     $("names").onchange = () => post("/api/names", {names: [...$("names").querySelectorAll("input")].map(i => i.value)});
   }
@@ -214,6 +245,13 @@ loop();
 
 $("goals").onclick = e => { const g = e.target.dataset.goal; if (g) post("/api/goal", {goal: g}); };
 $("newGroup").onclick = () => post("/api/new-group");
+let starting = false;
+$("details").onclick = () => document.body.classList.toggle("simple");
+$("startBtn").onclick = async () => {
+  starting = true; $("startBtn").disabled = true;
+  $("topicBig").className = "empty"; $("topicBig").textContent = "Picking a topic…";
+  try { await post("/api/start"); } finally { starting = false; $("startBtn").disabled = false; }
+};
 $("cal").onclick = () => post("/api/calibrate");
 $("btn0").onclick = () => post("/api/button", {id: 0});
 $("btn1").onclick = () => post("/api/button", {id: 1});

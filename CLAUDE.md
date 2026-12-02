@@ -73,6 +73,8 @@ one tap per second.
   blue fills and a one-pixel chase all rendered, with no errors or resets. Still
   to calibrate: which pixel faces which seat (`LED_OFFSET`), once it's mounted
   with the servo.
+- Seat names (12/1): the defaults are Grok (seat 0, was Ana), Claude (seat 1,
+  was Ben) and ChatGPT (seat 2, was Cy). Notes below still say Ana/Ben/Cy.
 - Demo layout and calibration (12/1, `app.py`): `HANDOFF_BEARINGS = [135, 225,
   45]` puts Ana at 135 (the arrow's rest position, bottom of the dashboard),
   Ben at 225 (right on the dashboard) and Cy at 45 (left). The ring is calibrated
@@ -90,6 +92,67 @@ one tap per second.
   style. Requests expire after 30 s. Asked-for invites don't train the style
   learner. Hardware run: Ana held, Cy squeezed, Ana let go, and Claude invited
   Cy with "Cy, welcome in! What's the best trip you've ever taken?"
+- Autonomous flow (12/1, after a friends playtest):
+  - The arrow follows whoever is talking, and every invitation turns it to the
+    invitee. "point" vs "glow" now differ only in the light (bright, fast pulse
+    vs. soft, slow glow).
+  - A turn past about twice the group's usual (15-40 s, 25 s before history), or
+    60%+ of the talk after 3+ turns, blinks that side of the ring red ("time to
+    pass it on"). When they let go, someone else is invited after the usual pause.
+  - An unanswered turn is picked up after the usual pause plus 2.5 s.
+  - Start (big button) gets a topic from Claude, falling back to a local list,
+    and resets the group.
+  - Squeezers get no topic question; first-time speakers get the topic question;
+    people who have spoken get a "what about you" angle.
+  - The default page is minimal; "details" shows the operator view.
+  - Ben's pad (green/orange, A7) twice fired on its own; reseat it before demos.
+- Lights and escalation (12/1, third playtest round):
+  - One light vocabulary: calm warm breathing; white on the speaker; blue =
+    wants in; orange blink on the speaker = heads-up, wrap up soon; bright warm
+    pulse with the arrow = your turn (point and glow look the same now); soft
+    whole ring = a group prompt or new topic.
+  - Lights warn first, then the arrow acts. The heads-up never moves the arrow.
+    When the speaker lets go, the arrow turns to the next person immediately.
+    If they keep going 6 s (`HEADS_UP_S`), it turns anyway.
+  - Heads-up triggers: a squeeze waiting 5 s (both modes); the third person left
+    out by the others for `exclude_limit()` (60 s early, about 36 s late; 1.5x
+    as a backstop in conductor mode); the long-turn equation (rules mode); or
+    Claude's `now: nudge`.
+  - An invite made while the speaker still holds isn't counted as a pass until
+    someone newly takes the floor.
+  - Hardware run: ChatGPT squeezed, the heads-up blinked on Grok with the arrow
+    still on Grok, Grok let go, and the arrow swung to ChatGPT at once.
+- Claude conductor (12/1, `laptop/hearth/conductor.py`, on by default when a
+  key is present; switch under details):
+  - Claude makes the judgment calls. While someone holds, it gets a timeline
+    every ~8 s and on each squeeze: turns, squeezes, 0-3 mic windows, invites
+    and passes, shares and trends, topic, and the rule-of-thumb limit. Never
+    audio or words.
+  - It replies `now` (wait or nudge) and `when_free` (invite with style, line
+    and after_s; group_prompt; new_topic; or wait). A planned invite is
+    dropped if anyone retakes the floor during after_s, which protects flow.
+    Silences are re-asked at +8 s, up to 4 times.
+  - The local reflexes stay: the arrow follows the speaker, the squeeze glow,
+    the blink display. If Claude errors with nothing recent, or is 5 s late
+    for a gap, the rules decide.
+  - `tools/eval_conductor.py` runs 10 hand-written scenarios against live
+    Claude: 10/10 matched (flow, monologue plus squeezes, a story the table
+    enjoys, two squeezes, awkward silence, thinking pause, repeated passer,
+    laughter, forgotten pads, late dominance).
+  - Hardware run: Grok, then Claude; ChatGPT squeezed mid-turn; when Claude let
+    go, "ChatGPT, go ahead" and the arrow turned to ChatGPT. 4/4 calls OK.
+- Second playtest round (12/1):
+  - The nudge is an equation, `nudge_limit()` in `app.py`. It is lenient in
+    minute 1, then patience halves by minute 3. Imbalance only bites as
+    patience runs out, and the 60 s share trend (the derivative) tightens or
+    relaxes it. Base 25 s: minute 1 at 90% gives 25 s; minute 5 balanced 18 s;
+    minute 5 at 90% about 8 s. Floor 6 s.
+  - During a nudge the arrow already points at who goes next, and their ring
+    side warms.
+  - After 20 s with no pad touched, Claude picks a new topic and the whole ring
+    flashes.
+  - Servo speed raised to 150 deg/s (was 60) now that it has its own supply.
+    A fast 7-swing check showed no USB drop.
 - Topic (12/1): the dashboard topic box (`/api/topic`) is sent to Claude, which
   turns invitation lines into an easy question about it.
 - Claude key: the `hearth-nano` launch config reads `~/.hearth_anthropic_key`

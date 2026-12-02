@@ -7,8 +7,8 @@ The invitation adapts instead of following a fixed script:
   * WHO: the seat outside the exchanging pair that is most unheard. A seat that
     passed is backed off (longer cooldown, needs to be more unheard) and is
     re-offered at most twice per group.
-  * HOW: "point" (servo turns to them + bright pulse) or "glow" (servo stays
-    centred, soft pulse toward them). Chosen by Thompson sampling on how often
+  * HOW: the arrow always turns to them; "point" adds a bright, fast pulse and
+    "glow" a soft, slow one. Chosen by Thompson sampling on how often
     each style was taken, persisted across groups; softened after a pass; and
     overridable by the Claude advisor (advisor.py) when its advice is fresh.
 Every offer carries a one-line `why` so the operator console can explain it.
@@ -65,6 +65,7 @@ class Handoff:
     MAX_OFFERS = 3                     # per seat per group
     PASS_COOLDOWN = 15.0               # s per previous pass before re-offering
     MIN_OPEN = 3.0                     # s an offer stays up even if someone else talks
+    SOLO_EXTRA = 2.5                   # extra lull after an unanswered turn before inviting
 
     def __init__(self, learner=None, advisor=None):
         self.learner = learner or StyleLearner()
@@ -75,6 +76,7 @@ class Handoff:
         self.open: dict | None = None
         self.offered_for = None        # turn object an offer was already made for
         self.seen = 0                  # engine.turns already observed
+        self.nudged_turn = None        # turn that ran long: invite someone right after it
 
     # ---------------- learning from the group ----------------
     def delay(self):
@@ -98,7 +100,10 @@ class Handoff:
         if seat.hand_on and seat.hand_since >= o["t"] - 0.2:
             taken = True
         elif (engine.floor is not None and engine.floor != o["target"]
+              and engine.seats[engine.floor].hand_since >= o["t"] - 0.2
               and now - o["t"] >= self.MIN_OPEN):
+            # Someone NEWLY took the floor (a speaker who simply keeps holding
+            # after a final-nail invite doesn't count; that offer times out).
             # Someone else took the floor instead. Not before MIN_OPEN: the servo
             # needs ~1.5 s to arrive, and bench 12/1 withdrew an offer after 1 s.
             taken = False
@@ -116,11 +121,14 @@ class Handoff:
         return sum(1 for x in self.offers.get(idx, []) if x is False)
 
     def candidate(self, engine, now):
-        """Most-unheard seat outside the last exchange that may be offered."""
+        """Most-unheard seat outside the last exchange that may be offered. After
+        a pair exchange that excludes both; after a lone turn, just its speaker.
+        After a turn that ran long, anyone else may be offered (no unheard bar)."""
         turn = engine.last_counted
-        if not turn or turn.responded_to is None:
+        if not turn:
             return None
-        pair = {turn.seat, turn.responded_to}
+        pair = {turn.seat} | ({turn.responded_to} if turn.responded_to is not None else set())
+        relaxed = self.nudged_turn is turn
         unheard = engine.unheard_scores(now)
         best, best_score = None, -1.0
         for s in engine.active_seats():
@@ -130,7 +138,7 @@ class Handoff:
             p = self.passes(i)
             if p and now - self.last_offer_t.get(i, -1e9) < self.PASS_COOLDOWN * p:
                 continue
-            need = 0.0 if s.turns == 0 else 0.35 + 0.15 * p
+            need = 0.0 if s.turns == 0 or relaxed else 0.35 + 0.15 * p
             score = unheard.get(i, 0) + (1.0 if s.turns == 0 else 0.0)
             if unheard.get(i, 0) >= need and score > best_score:
                 best, best_score = i, score
@@ -140,12 +148,17 @@ class Handoff:
     def invitation(self, engine, now):
         """Returns an offer dict {target, style, why, line, src, t, until} or None."""
         turn = engine.last_counted
-        if self.open or engine.cur or not turn or turn.end is None or turn.responded_to is None:
+        if self.open or engine.cur or not turn or turn.end is None:
             return None
         if self.offered_for is turn:
             return None
         age = now - turn.end
-        d = self.delay()
+        after_long = self.nudged_turn is turn
+        solo = turn.responded_to is None
+        # After a pair, invite at the group's own pace. After a lone turn, wait a
+        # little longer so someone can answer on their own. After a turn that ran
+        # long, move on as soon as the group's usual pause has passed.
+        d = self.delay() + (self.SOLO_EXTRA if solo and not after_long else 0.0)
         if age < d or age > d + self.WINDOW:
             return None
         if age < d + self.MIC_HOLD and now - engine.mic_t < 0.5 and engine.speaking_now():
@@ -157,6 +170,10 @@ class Handoff:
         s = engine.seats[target]
         p = self.passes(target)
         why = []
+        if after_long:
+            why.append(f"{engine.seats[turn.seat].name}'s turn ran long")
+        elif solo:
+            why.append("nobody picked it up")
         why.append("hasn't spoken yet" if s.turns == 0 else f"{round(100 * engine.talk_share(now).get(target, 0))}% of talk")
         why.append(f"waited {age:.1f}s to match the group's pace")
         advice = self.advisor.get(target, now) if self.advisor else None
@@ -190,11 +207,17 @@ class Handoff:
                 why.append(advice["why"])
         else:
             style, line, src = "point", None, "local"
+        return self.open_offer(engine, now, target, style, line, src, "; ".join(why), request=True)
+
+    def open_offer(self, engine, now, target, style, line, src, why, request=False):
+        """Open an invitation decided elsewhere (a squeeze, or the Claude conductor)."""
+        if self.open:
+            return None
         self.offered_for = engine.last_counted   # don't also offer the pair invite
         self.offers.setdefault(target, []).append(None)
         self.last_offer_t[target] = now
-        self.open = {"target": target, "style": style, "why": "; ".join(why), "line": line,
-                     "src": src, "t": now, "until": now + self.OFFER_S, "request": True}
+        self.open = {"target": target, "style": style, "why": why, "line": line,
+                     "src": src, "t": now, "until": now + self.OFFER_S, "request": request}
         return dict(self.open)
 
     def _rate(self, style):

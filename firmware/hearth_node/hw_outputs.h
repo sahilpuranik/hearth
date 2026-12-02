@@ -21,9 +21,12 @@ static Servo servo;
 static float servoPos = 135, servoTarget = 135;
 static uint32_t servoSettledAt = 0;
 static bool servoActive = false;
-// 60 deg/s (was 120): on 11/25 a 135->0 swing at 120 deg/s reset the board's
-// USB when servo and board shared one hub. Slower = smaller current surge.
-const float SERVO_DEG_PER_S = 60;
+// 150 deg/s (12/1): with the servo on its own wall charger and a shared ground,
+// the pointer must keep up with the light (a 90 deg turn takes 0.6 s). History:
+// on 11/25 a 120 deg/s swing reset the board's USB while the servo shared the
+// board's hub, so it ran at 60. Drop this again if a fast swing ever resets the
+// board.
+const float SERVO_DEG_PER_S = 150;
 
 static void servoWriteUs(int us) {
 #if HAS_SERVO

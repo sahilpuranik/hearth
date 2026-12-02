@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
+import statistics
 import os
 import threading
 import time
@@ -20,6 +22,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .advisor import Advisor, summarize
+from .conductor import Conductor
 from .handoff import Handoff, StyleLearner
 from .engine import Engine
 from .policy import GOALS, Policy, PolicyConfig
@@ -48,6 +51,64 @@ LED_DIR = -1
 # The request goes stale after REQUEST_TTL seconds.
 SQUEEZE_S = 1.0
 REQUEST_TTL = 30.0
+
+# Long-turn nudge ("time to pass it on"): see nudge_limit(). The base is about
+# twice the group's usual turn (NUDGE_MIN..NUDGE_MAX s, NUDGE_DEFAULT before any
+# history). It never goes below NUDGE_FLOOR s.
+NUDGE_MIN, NUDGE_MAX, NUDGE_DEFAULT, NUDGE_FLOOR = 15.0, 40.0, 25.0, 6.0
+GRACE_MIN, PATIENCE_HALF_MIN = 1.0, 2.0
+IDLE_TOPIC_S = 20.0       # nobody touches a pad this long: move to a new topic
+# Escalation (bench 12/1): lights warn first, then the arrow acts.
+# A heads-up blinks the speaker's side orange. When the speaker lets go, the
+# arrow turns to the next person immediately. If they keep talking HEADS_UP_S
+# past the heads-up, the arrow turns anyway.
+HEADS_UP_S = 6.0
+WANT_IN_WAIT = 5.0        # a squeeze waiting this long while someone talks: heads-up
+EXCLUDE_BASE = 60.0       # a third person left out this long (shrinks later on): heads-up
+
+
+def patience(minutes):
+    """1 for the first GRACE_MIN minutes, then 1/(1 + extra/half): 0.5 at minute 3."""
+    return 1.0 / (1.0 + max(0.0, minutes - GRACE_MIN) / PATIENCE_HALF_MIN)
+
+
+def exclude_limit(minutes):
+    """Seconds two people may keep the third out before a heads-up: 60 s early,
+    about 40 s by minute 3, about 36 s late."""
+    return EXCLUDE_BASE * (0.6 + 0.4 * patience(minutes))
+
+
+def nudge_limit(base, minutes, share, fair, trend):
+    """Seconds the current turn may run before the blink (bench 12/1: friends
+    wanted it lenient early and sharp later, especially for a dominant speaker).
+      patience p: 1 for the first GRACE_MIN minutes, then 1/(1 + extra/half),
+                  so 0.5 at minute 3 and 0.33 at minute 5
+      excess:     0 at a fair share, 1 when one person has all the talk
+      trend:      change in the speaker's share over the last minute (the
+                  derivative); rising shortens the limit, falling relaxes it
+    limit = base * (0.6 + 0.4p) * (1 - (1 - p) * excess) * clamp(1 - 2*trend)
+    Examples, base 25 s: minute 1 at 90% -> 25 s; minute 5 balanced -> 18 s;
+    minute 5 at 90% -> 8 s."""
+    p = patience(minutes)
+    excess = max(0.0, share - fair) / (1.0 - fair) if fair < 1 else 0.0
+    limit = base * (0.6 + 0.4 * p) * (1.0 - (1.0 - p) * excess)
+    if minutes > GRACE_MIN:                 # early on, everyone's share swings wildly
+        limit *= min(1.3, max(0.6, 1.0 - 2.0 * trend))
+    return max(NUDGE_FLOOR, limit)
+
+# Start-button topics when Claude is unreachable.
+TOPICS = [
+    "What's the best trip you've ever taken?",
+    "What's a food you could eat every week?",
+    "What's something you learned recently that surprised you?",
+    "What would your perfect Saturday look like?",
+    "What's a small thing that always makes your day better?",
+    "What's a skill you'd love to learn and why?",
+    "What's the best concert or live event you've been to?",
+    "If you could live anywhere for a year, where would it be?",
+    "What's a show or book you'd recommend to anyone?",
+    "What's the most memorable meal you've had?",
+]
 
 
 def led_pos(bearing):
@@ -84,6 +145,22 @@ class Hub:
         self.topic = topic        # optional conversation theme, sent to Claude
         self.pending: dict[int, float] = {}    # presses held back: squeeze or turn?
         self.requests: dict[int, float] = {}   # seat -> when they squeezed to join
+        self.recent_topics: list[str] = []
+        self.nudge = None         # {"seat", "turn", "name", "why", "next"} while a turn runs long
+        self.share_hist: list[tuple[float, dict]] = []   # (t, talk shares) every 5 s, for trends
+        self.topic_t = 0.0        # when the topic last changed
+        self.topic_busy = False   # an idle-topic fetch is in flight
+        # Claude conductor (conductor.py): judgment calls; the rules are the fallback.
+        self.conductor = Conductor(client=self.advisor.client) if self.advisor else None
+        self.conductor_on = bool(self.conductor and self.conductor.available)
+        self.mic_hist: list[tuple[float, int | None]] = []   # (t, 0-3 level) every 2 s
+        self.cd_last_ask = -1e9
+        self.cd_req_n = 0
+        self.cd_free_since = None  # when the floor last became free
+        self.cd_key = None         # decision key for the current free stretch
+        self.cd_plan = None        # {"d": decision, "at": when to act}
+        self.cd_next_ask = None    # next silence check
+        self.cd_silences = 0
         self.servo_deg = 135.0
         self.flash_until = 0.0
         self.log: list[dict] = []
@@ -137,11 +214,34 @@ class Hub:
         self.log = self.log[-30:]
         self.record("request", seat=seat)
         if self.advisor:            # let Claude prepare a welcoming line for them
-            self.advisor.request(seat, summarize(self.eng, self.handoff, seat, t, self.topic, asked=True))
+            self.advisor.request(seat, summarize(self.eng, self.handoff, seat, t, self.topic, asked=True),
+                                 urgent=True)
+
+    def start(self):
+        """The Start button: a fresh group with a fresh topic, from Claude when it
+        answers in time, otherwise from the local list. Never holds the lock
+        during the network call."""
+        avoid = self.recent_topics[-6:]
+        topic = self.advisor.topic(avoid) if self.advisor else None
+        src = "claude" if topic else "local"
+        if not topic:
+            topic = random.choice([t for t in TOPICS if t not in avoid] or TOPICS)
+        self.new_group()
+        self.set_topic(topic)
+        with self.lock:
+            self.recent_topics.append(topic)
+            self.topic_src = src
+        return {"topic": topic, "src": src}
+
+    def set_conductor(self, on):
+        with self.lock:
+            self.conductor_on = bool(on) and bool(self.conductor and self.conductor.available)
+            self.record("conductor_mode", on=self.conductor_on)
 
     def set_topic(self, topic):
         with self.lock:
             self.topic = str(topic or "").strip()[:120]
+            self.topic_t = self.now()
             self.prompts.topic = self.topic
             if self.advisor:
                 self.advisor.reset()   # advice written before the topic changed is stale
@@ -171,6 +271,10 @@ class Hub:
                 self.prompt = None
                 self.pending.clear()
                 self.requests.clear()
+                self.nudge = None
+                self.share_hist.clear()
+                self.cd_free_since = self.cd_plan = self.cd_key = self.cd_next_ask = None
+                self.cd_silences = 0
                 self.servo_deg = 135
                 self.log.clear()
                 self.record("new_group")
@@ -254,21 +358,46 @@ class Hub:
                 if e.get("id") == self.offer_log_id:
                     e["outcome"] = "success" if done["taken"] else "fail"
             self.record("invitation_result", target=done["target"], style=done["style"], taken=done["taken"])
-        if h.seen > n_before:          # a new counted turn: ask Claude ahead of time
+        self._sample_mic(t)
+        use_cd = self._conductor_ready()
+        if h.seen > n_before and not use_cd:   # a new counted turn: ask the advisor ahead
             nxt = min(self.requests, key=self.requests.get) if self.requests else h.candidate(self.eng, t)
             if nxt is not None and self.advisor:
                 self.advisor.request(nxt, summarize(self.eng, h, nxt, t, self.topic, asked=nxt in self.requests))
+        if use_cd:
+            self._sample_shares(t)
+            self._conductor_step(t)
+        else:
+            self._nudge_step(t)
+        self._escalate(t)
+        self._idle_step(t)
         for seat, ts in list(self.requests.items()):   # fulfilled or stale requests
             if self.eng.seats[seat].hand_on or self.eng.floor == seat or t - ts > REQUEST_TTL:
                 del self.requests[seat]
                 if t - ts > REQUEST_TTL:
                     self.record("request_expired", seat=seat)
         o = None
-        if self.requests and h.open is None and self.eng.cur is None and self.eng.floor is None:
-            seat = min(self.requests, key=self.requests.get)     # earliest squeeze first
-            o = h.request_invitation(self.eng, t, seat, self.requests.pop(seat))
-        if o is None:
-            o = h.invitation(self.eng, t)
+        if not use_cd:
+            if self.requests and h.open is None and self.eng.cur is None and self.eng.floor is None:
+                seat = min(self.requests, key=self.requests.get)     # earliest squeeze first
+                o = h.request_invitation(self.eng, t, seat, self.requests.pop(seat))
+            if o is None:
+                o = h.invitation(self.eng, t)
+        self._show_offer(o, t)
+        # Clear once the offer resolves (taken, passed after MIN_OPEN, or expired),
+        # not the instant anyone touches a pad: that cut off the servo mid-turn.
+        # A group prompt has no offer behind it and simply times out.
+        if self.prompt and ((h.open is None and not self.prompt.get("group")) or t > self.prompt["until"]):
+            self.prompt = None
+        # The arrow is a live "who has the floor" pointer: it follows the speaker,
+        # turns to an invitee, and otherwise stays put (bench 12/1).
+        p = self.prompt
+        if p and p.get("target") is not None:   # any invite: the arrow turns to them;
+            self.servo_deg = self.bearings[p["target"]]   # the style is in the light
+        elif self.eng.floor is not None:
+            self.servo_deg = self.bearings[self.eng.floor]
+
+    def _show_offer(self, o, t):
         if o:
             name = self.eng.seats[o["target"]].name
             fallback = f"{name}, you wanted in, go ahead." if o.get("request") else f"{name}, want to jump in?"
@@ -280,12 +409,316 @@ class Hub:
             self.log = self.log[-30:]
             self.offer_log_id = self.prompt["id"]
             self.record("invitation", target=o["target"], style=o["style"], why=o["why"], src=o["src"])
-        # Clear once the offer resolves (taken, passed after MIN_OPEN, or expired),
-        # not the instant anyone touches a pad: that cut off the servo mid-turn.
-        if self.prompt and (h.open is None or t > self.prompt["until"]):
-            self.prompt = None
-        p = self.prompt
-        self.servo_deg = self.bearings[p["target"]] if p and p["style"] == "point" else 135
+
+    # ---------------- Claude conductor ----------------
+    def _conductor_ready(self):
+        c = self.conductor
+        if not (self.conductor_on and c and c.available):
+            return False
+        # Failing (offline, auth, bad replies) with nothing recent to go on: rules.
+        return not (c.err and (c.decision is None or c.clock() - c.decision["t"] > 30))
+
+    def _sample_mic(self, t):
+        if self.mic_hist and t - self.mic_hist[-1][0] < 2:
+            return
+        e, lvl = self.eng, None
+        if e.mic_db is not None and e.noise_floor_db is not None and t - e.mic_t < 3:
+            rel = e.mic_db - e.noise_floor_db
+            lvl = 0 if rel < 3 else 1 if rel < 8 else 2 if rel < 14 else 3
+        self.mic_hist = (self.mic_hist + [(t, lvl)])[-15:]
+
+    def _timeline(self, t, situation):
+        """Everything Claude sees: names, timings, pad events, coarse mic levels,
+        the topic. Never audio or words."""
+        e = self.eng
+        names = [s.name for s in e.seats]
+        mins = (t - e.start_t) / 60 if e.start_t is not None else 0.0
+        share = e.talk_share(t)
+        def trend(i):
+            d = self._trend(i, t)
+            return " rising" if d > 0.03 else " falling" if d < -0.03 else ""
+        out = [f"Seats: {', '.join(names)}.",
+               f"Topic: {self.topic or 'none yet'}. Conversation minute {mins:.1f}.",
+               "Talk share: " + ", ".join(f"{names[i]} {round(100 * share.get(i, 0))}%{trend(i)}"
+                                           for i in range(len(names)))]
+        ev = []
+        for x in e.turns[-10:]:
+            if not x.counted or x.end is None:
+                continue
+            ans = f", answering {names[x.responded_to]}" if x.responded_to is not None else ""
+            ev.append((x.start, f"{names[x.seat]} held {x.end - x.start:.0f}s{ans}"))
+        for g in self.log[-12:]:
+            ev.append((g["t"], f"[{g['kind']}] {g['text']}" + (f" -> {g['outcome']}" if g.get("outcome") else "")))
+        c = e.cur
+        if c is not None and c.counted:
+            ev.append((c.start, f"{names[c.seat]} is holding now ({e.current_turn_len(t):.0f}s so far)"))
+        out.append("Recent events (seconds ago):")
+        out += [f"  -{max(0, round(t - ts))}s {txt}" for ts, txt in sorted(ev)[-14:]] or ["  (nothing yet)"]
+        lv = [("?" if v is None else str(v)) for _, v in self.mic_hist[-10:]]
+        out.append(f"Mic, last {2 * len(lv)}s in 2s windows (0 = room background, 3 = loud): {' '.join(lv) or 'none'}")
+        if self.requests:
+            out.append("Waiting squeezes: " + ", ".join(f"{names[k]} ({t - v:.0f}s ago)"
+                                                         for k, v in sorted(self.requests.items(), key=lambda kv: kv[1])))
+        inv = [f"{names[i]} invited {len(o)}x (took {o.count(True)}, passed {o.count(False)})"
+               for i, o in self.handoff.offers.items() if o]
+        if inv:
+            out.append("Invitations so far: " + "; ".join(inv))
+        lo = self._left_out(t)
+        if lo:
+            out.append(f"Left out: {names[lo[0]]} hasn't held a pad for {lo[1]:.0f}s while others took "
+                       f"{lo[2]} turns (rule of thumb: include after ~{exclude_limit(mins):.0f}s).")
+        if c is not None and c.counted and e.floor == c.seat:
+            lim = self._nudge_info(t)
+            if lim:
+                out.append(f"Rule of thumb: this turn's limit is {lim[0]:.0f}s (now {lim[1]:.0f}s).")
+        out.append(f"Situation: {situation}.")
+        return "\n".join(out)
+
+    def _conductor_step(self, t):
+        e, cd, c = self.eng, self.conductor, self.eng.cur
+        names = [s.name for s in e.seats]
+        if c is not None and c.counted and e.floor == c.seat:          # someone is talking
+            self.cd_free_since = self.cd_plan = self.cd_next_ask = None
+            self.cd_silences = 0
+            key = ("turn", id(c))
+            if t - self.cd_last_ask >= 8 or len(self.requests) != self.cd_req_n:
+                if cd.ask(key, self._timeline(t, f"{names[c.seat]} is still holding; "
+                                                 "decide now, and for the moment they stop"), names):
+                    self.cd_last_ask, self.cd_req_n = t, len(self.requests)
+            d = cd.get(key)
+            if d and d["now"] == "nudge" and not (self.nudge and self.nudge["turn"] is c):
+                inv = d["action"] == "invite"
+                self._heads_up(c, t, d["target"] if inv else None, f"Claude: {d['why']}", "claude",
+                               line=d["line"] if inv else None, style=d["style"])
+            self._nudge_step(t, scale=1.5, long_turns=False)   # backstop: nobody stays out forever
+            return
+        free = (c is None and e.floor is None and not self.pending
+                and self.handoff.open is None and not self.prompt)
+        if not free:
+            self.cd_free_since = self.cd_plan = self.cd_next_ask = None
+            return
+        last = e.last_counted
+        if last is None:
+            return                                   # nobody has talked yet
+        if self.cd_free_since is None:               # the floor just became free
+            self.cd_free_since = t
+            self.cd_key = ("turn", id(last))         # the decision prepared during their turn
+            self.cd_silences = 0
+            if cd.get(self.cd_key) is None:
+                cd.ask(self.cd_key, self._timeline(t, "the floor just became free"), names)
+        if self.cd_plan is None:
+            d = cd.get(self.cd_key)
+            if d:
+                base = self.cd_free_since if self.cd_key[0] == "turn" else t   # app clock
+                self.cd_plan = {"d": d, "at": base + d["after_s"]}
+            elif t - self.cd_free_since > 5 and self.cd_key[0] == "turn":
+                self._rule_fallback(t)               # Claude too slow for this gap
+                return
+        if self.cd_plan and t >= self.cd_plan["at"]:
+            d, self.cd_plan = self.cd_plan["d"], None
+            self._cd_execute(d, t)
+            self.cd_key = ("done", id(last), self.cd_silences)
+            self.cd_next_ask = t + 8
+        if self.cd_next_ask is not None and t >= self.cd_next_ask and self.cd_silences < 4:
+            self.cd_silences += 1
+            self.cd_key = ("silence", id(last), self.cd_silences)
+            quiet = t - self.cd_free_since
+            if cd.ask(self.cd_key, self._timeline(t, f"nobody has held a pad for {quiet:.0f}s"), names):
+                self.cd_next_ask = None
+            else:
+                self.cd_next_ask = t + 2
+
+    def _rule_fallback(self, t):
+        self.cd_key = ("fallback", self.cd_free_since)
+        self.cd_next_ask = t + 8
+        h = self.handoff
+        if self.requests:
+            seat = min(self.requests, key=self.requests.get)
+            self._show_offer(h.request_invitation(self.eng, t, seat, self.requests.pop(seat)), t)
+            return
+        target = h.candidate(self.eng, t)
+        if target is not None:
+            self._show_offer(h.open_offer(self.eng, t, target, self.learner.choose(), None, "local",
+                                          "Claude was slow; rules decided"), t)
+
+    def _cd_execute(self, d, t):
+        e = self.eng
+        act = d["action"]
+        self.record("conductor", action=act, target=d["target"], why=d["why"])
+        if act == "invite" and d["target"] is not None and not e.seats[d["target"]].hand_on:
+            asked = self.requests.pop(d["target"], None) is not None
+            o = self.handoff.open_offer(e, t, d["target"], d["style"], d["line"] or None, "claude",
+                                        f"Claude: {d['why']}", request=asked)
+            self._show_offer(o, t)
+        elif act == "group_prompt":
+            text = d["line"] or "Anyone want to jump in?"
+            self.prompt = {"id": len(self.log) + 1, "kind": "group", "target": None, "style": "glow",
+                           "why": f"Claude: {d['why']}", "src": "claude", "t0": t, "text": text,
+                           "until": t + 8, "group": True}
+            self.log.append({"id": self.prompt["id"], "t": round(t), "kind": "group prompt",
+                             "text": f"{text} ({d['why']})", "src": "claude", "outcome": None})
+            self.log = self.log[-30:]
+        elif act == "new_topic" and not self.topic_busy:
+            self.topic_busy, self.topic_t = True, t
+            if self.advisor and self.advisor.client:
+                threading.Thread(target=self._idle_topic, daemon=True).start()
+            else:
+                self._idle_topic()
+
+    def _nudge_info(self, t):
+        """(limit, turn length) for the current speaker under nudge_limit()."""
+        e, c = self.eng, self.eng.cur
+        if c is None or not c.counted:
+            return None
+        done = [x.end - x.start for x in e.turns[-8:] if x.counted and x.end is not None]
+        base = min(NUDGE_MAX, max(NUDGE_MIN, 2 * statistics.median(done))) if done else NUDGE_DEFAULT
+        minutes = (t - e.start_t) / 60 if e.start_t is not None else 0.0
+        share = e.talk_share(t).get(c.seat, 0.0)
+        fair = 1.0 / max(1, len(e.active_seats()))
+        return nudge_limit(base, minutes, share, fair, self._trend(c.seat, t)), e.current_turn_len(t)
+
+    def _sample_shares(self, t):
+        e, c = self.eng, self.eng.cur
+        talked = any(x.counted for x in e.turns) or (c is not None and c.counted)
+        if talked and (not self.share_hist or t - self.share_hist[-1][0] >= 5):
+            self.share_hist.append((t, e.talk_share(t)))
+            self.share_hist = [x for x in self.share_hist if t - x[0] <= 90]
+
+    def _trend(self, seat, t):
+        """Change in this seat's talk share over the last ~60 s (0 if too new)."""
+        old = next(((ts, sh) for ts, sh in self.share_hist if t - ts <= 60), None)
+        if not old or t - old[0] < 20:
+            return 0.0
+        return self.eng.talk_share(t).get(seat, 0.0) - old[1].get(seat, 0.0)
+
+    def _nudge_step(self, t, scale=1.0, long_turns=True):
+        """Local heads-up triggers. Rules mode: everything at scale 1. Conductor
+        mode: a backstop. A waiting squeeze still gets its heads-up after
+        WANT_IN_WAIT (the team wants that one fast); "left out" waits 1.5x; there
+        is no long-turn rule (Claude judges stories vs. monologues)."""
+        e, c = self.eng, self.eng.cur
+        self._sample_shares(t)
+        if c is None or not c.counted or e.floor != c.seat:
+            return
+        if self.nudge and self.nudge["turn"] is c:
+            return
+        names = [x.name for x in e.seats]
+        minutes = (t - e.start_t) / 60 if e.start_t is not None else 0.0
+        if self.requests:                                  # someone is waiting to get in
+            seat, ts = min(self.requests.items(), key=lambda kv: kv[1])
+            if t - ts >= WANT_IN_WAIT:
+                return self._heads_up(c, t, seat, f"{names[seat]} wants in ({t - ts:.0f}s)", "local")
+        lo = self._left_out(t)                             # a pair keeping the third out
+        if lo and lo[1] >= exclude_limit(minutes) * scale:
+            return self._heads_up(c, t, lo[0], f"{names[lo[0]]} left out for {lo[1]:.0f}s", "local")
+        if not long_turns:
+            return
+        info = self._nudge_info(t)
+        if info and info[1] >= info[0]:
+            share = e.talk_share(t).get(c.seat, 0.0)
+            why = (f"{info[1]:.0f}s turn >= limit {info[0]:.0f}s ({minutes:.1f} min in, "
+                   f"{round(100 * share)}% share)")
+            nxt = min(self.requests, key=self.requests.get) if self.requests else self.handoff.candidate(e, t)
+            self._heads_up(c, t, nxt, why, "local")
+
+    def _left_out(self, t):
+        """(seat, seconds out, turns by others since) for whoever the others have
+        kept out longest, while someone talks; None if nobody qualifies."""
+        e, c = self.eng, self.eng.cur
+        if c is None or e.start_t is None:
+            return None
+        best = None
+        for st in e.active_seats():
+            if st.idx == c.seat or st.hand_on:
+                continue
+            last = self.handoff.last_offer_t.get(st.idx, -1e9)
+            if t - last < 30 * (1 + self.handoff.passes(st.idx)):
+                continue                                   # just invited: don't nag
+            ends = [x.end for x in e.turns if x.seat == st.idx and x.counted and x.end is not None]
+            since = max(ends) if ends else e.start_t
+            others = sum(1 for x in e.turns if x.counted and x.start >= since and x.seat != st.idx)
+            if others >= 3 and (best is None or t - since > best[1]):
+                best = (st.idx, t - since, others)
+        return best
+
+    def _heads_up(self, c, t, nxt, why, src, line=None, style=None):
+        name = self.eng.seats[c.seat].name
+        self.handoff.nudged_turn = c
+        self.nudge = {"seat": c.seat, "turn": c, "name": name, "why": why, "next": nxt,
+                      "t0": t, "line": line, "style": style, "src": src}
+        nxt_name = f", {self.eng.seats[nxt].name} next" if nxt is not None else ""
+        self.log.append({"id": len(self.log) + 1, "t": round(t), "kind": "heads-up",
+                         "text": f"{name}, wrap up soon{nxt_name} ({why})", "src": src, "outcome": None})
+        self.log = self.log[-30:]
+        self.record("heads_up", seat=c.seat, why=why, next=nxt, src=src)
+
+    def _escalate(self, t):
+        """Heads-up -> handoff. When the speaker lets go, hand to the next person
+        right away. If they keep going HEADS_UP_S past the heads-up, the arrow
+        turns anyway (the final nail)."""
+        hu, e, h = self.nudge, self.eng, self.handoff
+        if not hu:
+            return
+        if e.floor != hu["seat"]:
+            if e.floor is None and h.open is None and not self.prompt:
+                self._hand_to_next(hu, t)
+            self.nudge = None
+        elif t - hu["t0"] >= HEADS_UP_S and not hu.get("nailed") and h.open is None and not self.prompt:
+            hu["nailed"] = True
+            self._hand_to_next(hu, t)
+
+    def _hand_to_next(self, hu, t):
+        e = self.eng
+        nxt = min(self.requests, key=self.requests.get) if self.requests else hu.get("next")
+        if nxt is None:
+            nxt = self.handoff.candidate(e, t)
+        if nxt is None or nxt == hu["seat"] or e.seats[nxt].hand_on:
+            return
+        asked = self.requests.pop(nxt, None) is not None
+        line, style, src = hu.get("line"), hu.get("style"), hu["src"]
+        if not line and self._conductor_ready():           # Claude's prepared words, if any
+            d = self.conductor.get(("turn", id(hu["turn"])))
+            if d and d["action"] == "invite" and d["target"] == nxt and d["line"]:
+                line, style, src = d["line"], d["style"], "claude"
+        if not line and self.advisor and not self._conductor_ready():
+            a = self.advisor.get(nxt, t)
+            if a:
+                line, style, src = a["line"], a["style"], "claude"
+        o = self.handoff.open_offer(e, t, nxt, style or "point", line or None, src,
+                                    f"after heads-up: {hu['why']}", request=asked)
+        self._show_offer(o, t)
+
+    def _idle_step(self, t):
+        """Nobody has touched a pad for IDLE_TOPIC_S: move on to a new topic."""
+        e = self.eng
+        if (not self.topic or self.topic_busy or self.prompt or self.requests or self.pending
+                or e.cur is not None or e.floor is not None
+                or t - max(e.last_activity, self.topic_t) < IDLE_TOPIC_S):
+            return
+        self.topic_busy = True
+        self.topic_t = t
+        if self.advisor and self.advisor.client:
+            threading.Thread(target=self._idle_topic, daemon=True).start()
+        else:
+            self._idle_topic()
+
+    def _idle_topic(self):
+        try:
+            avoid = self.recent_topics[-6:]
+            topic = self.advisor.topic(avoid) if self.advisor else None
+            src = "claude" if topic else "local"
+            topic = topic or random.choice([x for x in TOPICS if x not in avoid] or TOPICS)
+            self.set_topic(topic)
+            with self.lock:
+                t = self.now()
+                self.recent_topics.append(topic)
+                self.topic_src = src
+                self.flash_until = t + 1.5            # the whole ring flashes: new topic
+                self.log.append({"id": len(self.log) + 1, "t": round(t), "kind": "topic",
+                                 "text": f"Quiet for {IDLE_TOPIC_S:.0f}s, new topic: {topic}", "src": src, "outcome": None})
+                self.log = self.log[-30:]
+        finally:
+            self.topic_busy = False
 
     def _execute(self, a, t):
         names = [s.name for s in self.eng.seats]
@@ -360,10 +793,13 @@ class Hub:
         return px
 
     def _handoff_leds(self, t):
-        """Warm idle breathing; a white pixel toward whoever holds the floor;
-        an invitation pulses toward its seat: point = bright and fast,
-        glow = soft, slow and wider."""
+        """One light vocabulary (bench 12/1: the old mix was confusing):
+        calm warm breathing; white = talking; blue = wants in; orange blink on
+        the speaker = heads-up, wrap up soon; bright warm pulse + the arrow =
+        your turn; soft whole ring = a prompt for everyone or a new topic."""
         warm = (255, 120, 20)
+        if t < self.flash_until:                    # new topic: the whole ring flashes
+            return [tuple(int(c * 0.8) for c in warm)] * 12
         breath = 0.12 + 0.08 * math.sin(t * 1.2)
         px = [tuple(int(c * breath) for c in warm) for _ in range(12)]
 
@@ -377,15 +813,16 @@ class Hub:
                 paint(px, at(seat), (40, 140, 255), gain=0.3 + 0.25 * k)
         if self.eng.floor is not None:
             paint(px, at(self.eng.floor), (255, 200, 120))
-        if p:
+            if self.nudge and self.nudge["seat"] == self.eng.floor:   # time to pass it on
+                paint(px, at(self.eng.floor), (255, 50, 10), gain=1.0 if int(t * 4) % 2 else 0.12)
+        if p and p.get("group"):                    # a prompt for everyone: soft whole ring
+            k = 0.5 + 0.5 * math.sin(t * 2.0)
+            return [tuple(int(c * (0.25 + 0.35 * k)) for c in warm)] * 12
+        if p:                                       # your turn: one light, whatever the style
             i = at(p["target"])
-            if p.get("style") == "glow":
-                k = 0.5 + 0.5 * math.sin(t * 2.5)
-                paint(px, i, warm, spread=2.0, gain=0.7 * (0.3 + 0.7 * k))
-            else:
-                k = 0.5 + 0.5 * math.sin(t * 7)
-                paint(px, i, warm, spread=1.0, gain=0.35 * k)
-                paint(px, i, (255, 170, 60), gain=0.35 + 0.65 * k)
+            k = 0.5 + 0.5 * math.sin(t * 5)
+            paint(px, i, warm, spread=1.0, gain=0.3 + 0.2 * k)
+            paint(px, i, (255, 170, 60), gain=0.55 + 0.45 * k)
         return px
 
     # ---------------- dashboard state ----------------
@@ -416,7 +853,16 @@ class Hub:
                        {"on": self.advisor.client is not None, "err": self.advisor.err,
                         "calls": self.advisor.calls, "ok": self.advisor.ok},
                 "styles": self.learner.summary() if self.learner else None,
-                "topic": self.topic,
+                "topic": self.topic, "topic_src": getattr(self, "topic_src", None),
+                "conductor": None if not self.conductor else {
+                    "on": self.conductor_on, "available": self.conductor.available,
+                    "active": self._conductor_ready(), "calls": self.conductor.calls,
+                    "ok": self.conductor.ok, "err": self.conductor.err,
+                    "last": self.conductor.decision and {k: self.conductor.decision[k]
+                                                         for k in ("now", "action", "why")}},
+                "nudge": self.nudge and {**{k: self.nudge[k] for k in ("seat", "name", "why", "next")},
+                                         "next_name": None if self.nudge.get("next") is None
+                                         else self.eng.seats[self.nudge["next"]].name},
                 "requests": [{"seat": k, "name": self.eng.seats[k].name, "age": round(t - v)}
                              for k, v in sorted(self.requests.items(), key=lambda kv: kv[1])],
             }
@@ -458,12 +904,16 @@ def make_handler(hub: Hub):
             except ValueError:
                 return self._json({"error": "bad json"}, 400)
             p = self.path
+            if p == "/api/start":
+                return self._json({"ok": True, **hub.start()})
             if p == "/api/new-group":
                 hub.new_group()
             elif p == "/api/pad":
                 hub.pad(int(body["seat"]), bool(body["on"]), "sim")
             elif p == "/api/goal":
                 hub.set_goal(body["goal"])
+            elif p == "/api/conductor":
+                hub.set_conductor(body.get("on", True))
             elif p == "/api/topic":
                 hub.set_topic(body.get("topic", ""))
             elif p == "/api/names":
@@ -494,7 +944,7 @@ def main():
     ap.add_argument("--http", type=int, default=8000)
     args = ap.parse_args()
 
-    default_names = "Ana,Ben,Cy,Dee" if args.experimental else "Ana,Ben,Cy"
+    default_names = "Ana,Ben,Cy,Dee" if args.experimental else "Grok,Claude,ChatGPT"
     names = [n.strip() for n in (args.names or default_names).split(",") if n.strip()]
     if not 1 <= len(names) <= 4 or (not args.experimental and len(names) != 3):
         ap.error("use three names for the demo, or one to four with --experimental")
