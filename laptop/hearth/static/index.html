@@ -83,6 +83,11 @@
       <div id="topicBig" class="empty">Press Start to get a topic.</div>
       <button class="big" id="startBtn">Start</button>
       <div class="hint" style="margin-top:14px">Hold your pad while you talk. Want in? Give it a quick squeeze.</div>
+      <div id="micRow" style="margin-top:14px;display:flex;align-items:center;justify-content:center;gap:10px;font-size:13px;color:var(--dim)">
+        <span>🎙 mic</span>
+        <div class="bar" style="width:180px;height:10px;margin:0"><i id="micBar" style="width:0%;transition:width .12s"></i></div>
+        <span id="micDb" style="min-width:110px;text-align:left">–</span>
+      </div>
     </div>
     <div id="prompt" class="card idle"><div class="text">Listening…</div><div class="meta"></div></div>
     <div class="card detail"><h2>Interventions</h2><div id="log"></div></div>
@@ -183,6 +188,12 @@ function render() {
   $("sBal").textContent = Math.round(S.balance * 100) + "%";
   $("sCon").textContent = Math.round(S.connected * 100) + "%";
   $("sPace").textContent = S.pace.toFixed(1);
+  if (S.mic_db != null && S.noise_db != null) {
+    const above = Math.max(0, S.mic_db - S.noise_db);           // dB over the room's own background
+    $("micBar").style.width = Math.min(100, above / 30 * 100) + "%";
+    $("micBar").style.background = above >= 6 ? "var(--goal)" : "var(--dim)";
+    $("micDb").textContent = `${S.mic_db.toFixed(0)} dB · ${above >= 6 ? "talking" : "quiet"}`;
+  } else { $("micDb").textContent = "no mic"; }
   $("sMic").textContent = S.mic_db == null ? "–" : `${S.mic_db.toFixed(0)} (${S.noise_db.toFixed(0)})`;
   $("newGroup").hidden = !S.handoff;
   for (const id of ["goals", "btn0", "btn1"]) $(id).hidden = S.handoff;

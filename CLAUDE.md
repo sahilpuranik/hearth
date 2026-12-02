@@ -106,6 +106,16 @@ one tap per second.
     people who have spoken get a "what about you" angle.
   - The default page is minimal; "details" shows the operator view.
   - Ben's pad (green/orange, A7) twice fired on its own; reseat it before demos.
+- Filming (12/1): the `hearth-demo` launch config (`--demo`) makes Start always
+  give "What did you do over Thanksgiving break?" and starts the left-out
+  heads-up at 25 s. A run of the video script (Claude and Grok trade movie
+  turns, ChatGPT quiet): heads-up on Grok at 38 s; Grok let go; 1 s later the
+  arrow went to ChatGPT with "ChatGPT, how did you spend your Thanksgiving
+  break?". The main page shows a live mic meter (dB and quiet/talking).
+- Open issue: after hours of uptime and many app restarts, the mic stopped
+  reporting until the Nano reset. Light frames, fast servo swings and port
+  reopens did not reproduce it. Before filming, unplug and replug the Nano and
+  check that the meter moves ("no mic" means it stalled).
 - Lights and escalation (12/1, third playtest round):
   - One light vocabulary: calm warm breathing; white on the speaker; blue =
     wants in; orange blink on the speaker = heads-up, wrap up soon; bright warm
@@ -120,6 +130,11 @@ one tap per second.
     Claude's `now: nudge`.
   - An invite made while the speaker still holds isn't counted as a pass until
     someone newly takes the floor.
+  - Fourth playtest fixes (12/1): a waiting squeeze is always served first when
+    the floor frees, even if Claude planned another invite (Claude had invited
+    Grok while the person in Claude's seat waited). Claude's invites now obey
+    the pass cooldown and the offer cap (it had re-invited ChatGPT 3 times in
+    20 s). The heads-up runs 10 s before the arrow moves on its own.
   - Hardware run: ChatGPT squeezed, the heads-up blinked on Grok with the arrow
     still on Grok, Grok let go, and the arrow swung to ChatGPT at once.
 - Claude conductor (12/1, `laptop/hearth/conductor.py`, on by default when a

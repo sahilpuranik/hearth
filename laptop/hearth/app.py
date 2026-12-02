@@ -62,7 +62,7 @@ IDLE_TOPIC_S = 20.0       # nobody touches a pad this long: move to a new topic
 # A heads-up blinks the speaker's side orange. When the speaker lets go, the
 # arrow turns to the next person immediately. If they keep talking HEADS_UP_S
 # past the heads-up, the arrow turns anyway.
-HEADS_UP_S = 6.0
+HEADS_UP_S = 10.0         # playtest 12/1: 6 s gave too little time to wrap up
 WANT_IN_WAIT = 5.0        # a squeeze waiting this long while someone talks: heads-up
 EXCLUDE_BASE = 60.0       # a third person left out this long (shrinks later on): heads-up
 
@@ -72,10 +72,14 @@ def patience(minutes):
     return 1.0 / (1.0 + max(0.0, minutes - GRACE_MIN) / PATIENCE_HALF_MIN)
 
 
-def exclude_limit(minutes):
+def exclude_limit(minutes, base=EXCLUDE_BASE):
     """Seconds two people may keep the third out before a heads-up: 60 s early,
-    about 40 s by minute 3, about 36 s late."""
-    return EXCLUDE_BASE * (0.6 + 0.4 * patience(minutes))
+    about 40 s by minute 3, about 36 s late (demo mode starts at 25 s)."""
+    return base * (0.6 + 0.4 * patience(minutes))
+
+
+DEMO_TOPIC = "What did you do over Thanksgiving break?"
+DEMO_EXCLUDE = 25.0       # demo mode: the left-out heads-up fits a 1-minute video
 
 
 def nudge_limit(base, minutes, share, fair, trend):
@@ -128,7 +132,8 @@ def paint(px, pos, color, spread=0.0, gain=1.0):
 
 
 class Hub:
-    def __init__(self, names, board=None, use_llm=True, bearings=None, topic="", handoff=False, persist=True):
+    def __init__(self, names, board=None, use_llm=True, bearings=None, topic="", handoff=False, persist=True,
+                 demo=False):
         self.lock = threading.RLock()
         self.learner = StyleLearner(os.path.join(DATA, "handoff_state.json") if persist else None) \
             if handoff else None
@@ -146,6 +151,8 @@ class Hub:
         self.pending: dict[int, float] = {}    # presses held back: squeeze or turn?
         self.requests: dict[int, float] = {}   # seat -> when they squeezed to join
         self.recent_topics: list[str] = []
+        self.demo = demo          # filming: fixed Start topic, quicker left-out heads-up
+        self.exclude_base = DEMO_EXCLUDE if demo else EXCLUDE_BASE
         self.nudge = None         # {"seat", "turn", "name", "why", "next"} while a turn runs long
         self.share_hist: list[tuple[float, dict]] = []   # (t, talk shares) every 5 s, for trends
         self.topic_t = 0.0        # when the topic last changed
@@ -222,8 +229,11 @@ class Hub:
         answers in time, otherwise from the local list. Never holds the lock
         during the network call."""
         avoid = self.recent_topics[-6:]
-        topic = self.advisor.topic(avoid) if self.advisor else None
-        src = "claude" if topic else "local"
+        if self.demo:
+            topic, src = DEMO_TOPIC, "demo"
+        else:
+            topic = self.advisor.topic(avoid) if self.advisor else None
+            src = "claude" if topic else "local"
         if not topic:
             topic = random.choice([t for t in TOPICS if t not in avoid] or TOPICS)
         self.new_group()
@@ -466,7 +476,7 @@ class Hub:
         lo = self._left_out(t)
         if lo:
             out.append(f"Left out: {names[lo[0]]} hasn't held a pad for {lo[1]:.0f}s while others took "
-                       f"{lo[2]} turns (rule of thumb: include after ~{exclude_limit(mins):.0f}s).")
+                       f"{lo[2]} turns (rule of thumb: include after ~{exclude_limit(mins, self.exclude_base):.0f}s).")
         if c is not None and c.counted and e.floor == c.seat:
             lim = self._nudge_info(t)
             if lim:
@@ -500,6 +510,16 @@ class Hub:
         last = e.last_counted
         if last is None:
             return                                   # nobody has talked yet
+        if self.requests:                            # a squeeze always goes first (playtest
+            seat = min(self.requests, key=self.requests.get)   # 12/1: Claude invited Grok
+            d = cd.get(("turn", id(last)))           # while Claude-the-person waited)
+            line = d["line"] if d and d["action"] == "invite" and d["target"] == seat else None
+            o = self.handoff.request_invitation(e, t, seat, self.requests.pop(seat))
+            if o and line:
+                o["line"], o["src"] = line, "claude"
+            self._show_offer(o, t)
+            self.cd_free_since = self.cd_plan = None
+            return
         if self.cd_free_since is None:               # the floor just became free
             self.cd_free_since = t
             self.cd_key = ("turn", id(last))         # the decision prepared during their turn
@@ -545,6 +565,13 @@ class Hub:
         e = self.eng
         act = d["action"]
         self.record("conductor", action=act, target=d["target"], why=d["why"])
+        h = self.handoff
+        if act == "invite" and d["target"] is not None:
+            p = h.passes(d["target"])
+            if (len(h.offers.get(d["target"], [])) >= h.MAX_OFFERS
+                    or (p and t - h.last_offer_t.get(d["target"], -1e9) < h.PASS_COOLDOWN * p)):
+                self.record("conductor_skipped", target=d["target"], why="passed recently")
+                return                               # respect passes: no nagging
         if act == "invite" and d["target"] is not None and not e.seats[d["target"]].hand_on:
             asked = self.requests.pop(d["target"], None) is not None
             o = self.handoff.open_offer(e, t, d["target"], d["style"], d["line"] or None, "claude",
@@ -609,7 +636,7 @@ class Hub:
             if t - ts >= WANT_IN_WAIT:
                 return self._heads_up(c, t, seat, f"{names[seat]} wants in ({t - ts:.0f}s)", "local")
         lo = self._left_out(t)                             # a pair keeping the third out
-        if lo and lo[1] >= exclude_limit(minutes) * scale:
+        if lo and lo[1] >= exclude_limit(minutes, self.exclude_base) * scale:
             return self._heads_up(c, t, lo[0], f"{names[lo[0]]} left out for {lo[1]:.0f}s", "local")
         if not long_turns:
             return
@@ -942,6 +969,8 @@ def main():
     ap.add_argument("--experimental", action="store_true", help="run the original multi-goal policy")
     ap.add_argument("--topic", default="", help="optional context for prompts, e.g. 'ECE M119 demo day'")
     ap.add_argument("--http", type=int, default=8000)
+    ap.add_argument("--demo", action="store_true",
+                    help="filming: Start always gives the Thanksgiving topic; left-out heads-up after ~25 s")
     args = ap.parse_args()
 
     default_names = "Ana,Ben,Cy,Dee" if args.experimental else "Grok,Claude,ChatGPT"
@@ -953,7 +982,8 @@ def main():
         from .board import Board
 
         board = Board(args.port) if args.port else Board()
-    hub = Hub(names, board=board, use_llm=not args.no_llm, topic=args.topic, handoff=not args.experimental)
+    hub = Hub(names, board=board, use_llm=not args.no_llm, topic=args.topic, handoff=not args.experimental,
+              demo=args.demo)
     threading.Thread(target=hub.run, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", args.http), make_handler(hub))
     print(f"HEARTH running: http://localhost:{args.http}   (Ctrl-C to quit)")

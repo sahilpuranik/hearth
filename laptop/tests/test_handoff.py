@@ -341,10 +341,9 @@ class ConductorTest(HandoffTest):
         self.hub.pad(2, True, "sim"); self.tick(3.2); self.hub.pad(2, False, "sim")
         self.tick(4)
         self.hub.pad(0, False, "sim")
-        for t in (6.5, 7.0):                             # free from 6.5 (after the regrab window)
-            self.tick(t)
-        self.assertIsNone(self.hub.prompt)               # waiting the 1 s Claude asked for
-        self.tick(7.6)
+        self.tick(5.0)
+        self.assertIsNone(self.hub.prompt)               # regrab window: A might continue
+        self.tick(6.5)                                   # floor free: the squeeze is served at once
         p = self.hub.prompt
         self.assertEqual((p["target"], p["src"], p["text"]), (2, "claude", "C, go ahead"))
         self.assertEqual(self.hub.servo_deg, self.hub.bearings[2])
@@ -369,7 +368,9 @@ class ConductorTest(HandoffTest):
         self.assertTrue(n["why"].startswith("Claude:"))
         self.assertEqual(n["next"], 1)
         self.assertEqual(self.hub.servo_deg, self.hub.bearings[0])    # heads-up: arrow stays on A
-        self.tick(9.1)                                                 # A keeps going 6 s past it
+        self.tick(8.9)
+        self.assertIsNone(self.hub.prompt)                             # still just the lights
+        self.tick(13.1)                                                # A keeps going 10 s past it
         self.assertEqual(self.hub.prompt["target"], 1)
         self.assertEqual(self.hub.servo_deg, self.hub.bearings[1])    # the final nail
 
@@ -450,3 +451,41 @@ class EscalationTest(HandoffTest):
         a = self.hub.render_leds()
         self.hub.prompt["style"] = "glow"
         self.assertEqual(a, self.hub.render_leds())
+
+
+class SqueezeFirstTest(HandoffTest):
+    use = ConductorTest.use
+
+    def test_squeeze_beats_claudes_other_choice(self):
+        self.use(lambda system, user: _reply(target="A", line="A, add something?", after=0))
+        self.tick(1); self.hub.pad(1, True, "sim")              # B talks
+        self.tick(3)
+        self.hub.pad(2, True, "sim"); self.tick(3.2); self.hub.pad(2, False, "sim")   # C squeezes
+        self.tick(4); self.hub.pad(1, False, "sim")
+        self.tick(5.6)                                           # floor free
+        p = self.hub.prompt
+        self.assertEqual(p["target"], 2)                         # C, not Claude's pick A
+        self.assertEqual(self.hub.servo_deg, self.hub.bearings[2])
+
+    def test_claude_does_not_nag_after_a_pass(self):
+        self.use(lambda system, user: _reply(target="C", after=0))
+        self.tick(1); self.hub.pad(0, True, "sim")
+        self.tick(3); self.hub.pad(0, False, "sim")
+        self.tick(4.6)                                           # invite C
+        self.assertEqual(self.hub.prompt["target"], 2)
+        for t in (8, 10, 12.5):                                  # C never takes it: a pass
+            self.tick(t)
+        self.assertEqual(self.hub.handoff.passes(2), 1)
+        for t in (12.7, 13.0, 13.5, 14.0):                       # silence re-ask says "C" again,
+            self.tick(t)                                         # 8 s after the first invite
+        self.assertIsNone(self.hub.prompt)                       # but C just passed: no nagging
+
+
+class DemoModeTest(unittest.TestCase):
+    def test_demo_topic_and_quicker_left_out(self):
+        from hearth.app import Hub, DEMO_TOPIC, exclude_limit
+        hub = Hub(["A", "B", "C"], handoff=True, use_llm=False, persist=False, demo=True)
+        hub.record = lambda *a, **k: None
+        self.assertEqual(hub.start()["topic"], DEMO_TOPIC)
+        self.assertEqual(hub.start()["topic"], DEMO_TOPIC)          # every retake
+        self.assertEqual(exclude_limit(0.5, hub.exclude_base), 25.0)

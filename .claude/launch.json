@@ -11,6 +11,15 @@
       "port": 8000
     },
     {
+      "name": "hearth-demo",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "[ -f ~/.hearth_anthropic_key ] && export ANTHROPIC_API_KEY=\"$(cat ~/.hearth_anthropic_key)\"; cd laptop && exec .venv/bin/python -m hearth --port /dev/cu.usbmodem11401 --demo"
+      ],
+      "port": 8000
+    },
+    {
       "name": "hearth",
       "runtimeExecutable": "bash",
       "runtimeArgs": [
